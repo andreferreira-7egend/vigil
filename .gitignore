@@ -1,0 +1,21 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & local state
+.venv/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
+
+node_modules/
+web/test-results/

@@ -1,0 +1,257 @@
+@media (min-height: 940px) {
+  .connector {
+    height: 74px;
+  }
+  .scroll-space {
+    padding-top: 9vh;
+  }
+}
+
+@media (max-height: 795px) {
+  .scroll-space {
+    padding-top: 28px;
+  }
+  .connector {
+    height: 52px;
+  }
+  .connector:last-child {
+    height: 40px;
+  }
+  .node {
+    height: 70px;
+  }
+  .configure {
+    gap: 15px;
+  }
+  .panel-scroll {
+    padding-top: 16px;
+  }
+}
+
+@media (max-width: 1220px) {
+  :root {
+    --nav: 190px;
+    --panel: 348px;
+  }
+  .sidebar {
+    padding: 0 9px 10px;
+  }
+  .poll-card {
+    padding: 8px;
+  }
+  .panel-scroll {
+    padding: 18px;
+  }
+  .canvas-foot {
+    left: 15px;
+    right: 15px;
+    bottom: 15px;
+  }
+  .inspector .tabs {
+    gap: 18px;
+  }
+}
+
+@media (max-width: 1060px) {
+  :root {
+    --nav: 220px;
+  }
+  .sidebar {
+    display: none;
+  }
+  .menu-toggle .sidebar {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 0 0;
+    padding: 0 14px 14px;
+    z-index: 12;
+  }
+  .menu-toggle .scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: var(--scrim);
+    z-index: 11;
+    border: 0;
+    border-radius: 0;
+  }
+  .topbar {
+    padding: 0 16px;
+  }
+}
+
+@media (max-width: 850px) {
+  .topbar > .page-title:has(+ .crumb),
+  .topbar .crumb {
+    display: none;
+  }
+  .canvas-foot .control:nth-child(2) {
+    display: none;
+  }
+  .master.open-detail .collection {
+    display: none;
+  }
+  .master .detail {
+    width: 100%;
+    border: 0;
+  }
+  .inspector {
+    width: 325px;
+  }
+  .tabs button {
+    font-size: 12px;
+  }
+  .panel-scroll {
+    padding: 16px;
+  }
+}
+
+@media (max-width: 735px) {
+  :root {
+    --bar: 56px;
+  }
+  .editor {
+    flex-direction: column;
+  }
+  .viewport {
+    bottom: 50px;
+  }
+  .scroll-space {
+    padding: 20px 16px;
+  }
+  .connector {
+    height: 48px;
+  }
+  .inspector {
+    width: 100%;
+    border-left: none;
+    border-top: 1px solid var(--border);
+    height: 52%;
+    border-radius: 15px 15px 0 0;
+    box-shadow: var(--shadow-sheet);
+  }
+  .inspector > header {
+    padding: 10px 16px 4px;
+  }
+  .inspector > header h2 {
+    font-size: 14px;
+  }
+  .inspector .tabs {
+    padding: 0 16px;
+    gap: 24px;
+  }
+  .tabs button {
+    height: 36px;
+  }
+  .panel-scroll {
+    padding: 15px 16px;
+  }
+  .canvas-foot {
+    bottom: 9px;
+    left: 11px;
+    right: 11px;
+  }
+  .canvas-foot .control {
+    padding: 2px;
+  }
+  .canvas-foot .add-step {
+    padding: 5px 10px;
+    min-height: 32px;
+  }
+  .topbar {
+    gap: 8px;
+    padding: 0 12px;
+  }
+  .topbar .tools {
+    gap: 6px;
+  }
+  .topbar .tools .test span,
+  .topbar > .divider {
+    display: none;
+  }
+  .tools .save {
+    min-width: 60px;
+  }
+  .tools .test,
+  .tools .save {
+    padding: 6px 10px;
+    min-height: 33px;
+  }
+  .tools .save > svg {
+    display: none;
+  }
+  .tools .select {
+    max-width: 165px;
+  }
+  .flow-select {
+    margin-left: 0;
+    padding: 5px 0;
+    gap: 4px;
+  }
+  .page {
+    padding: 26px 15px 64px;
+    gap: 15px;
+  }
+  .page h1 {
+    font-size: 21px;
+  }
+  .padded,
+  .detail,
+  .box {
+    padding: 15px;
+  }
+  .line,
+  .entry {
+    gap: 9px;
+    padding: 13px;
+  }
+  .line {
+    flex-wrap: wrap;
+  }
+  .line .grow {
+    min-width: 100px;
+  }
+  .line button {
+    padding: 6px 9px;
+  }
+  .dialog-head,
+  .dialog-body,
+  .dialog-foot {
+    padding-inline: 16px;
+  }
+  .filters {
+    padding: 12px;
+  }
+  .row {
+    gap: 8px;
+  }
+  .row button {
+    white-space: normal;
+  }
+  .menu-row {
+    padding: 9px 6px;
+  }
+  .toast {
+    bottom: 14px;
+    width: max-content;
+  }
+  .stack {
+    gap: 14px;
+  }
+  .welcome-body {
+    padding-inline: 10px;
+  }
+  .welcome-body h1 {
+    font-size: 23px;
+  }
+  .welcome-body p {
+    font-size: 13px;
+  }
+  .welcome-body button {
+    padding-inline: 12px;
+  }
+  .diagram {
+    width: 335px;
+    max-width: 92vw;
+  }
+}
