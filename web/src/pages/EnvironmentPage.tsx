@@ -7,18 +7,22 @@ import { Topbar, useApp } from '../context/AppContext'
 export function SecretEditorModal({
   initial,
   close,
+  onSave,
 }: {
   initial: string
   close: () => void
+  onSave?: (name: string) => void
 }) {
   const { state, refresh } = useApp()
   const [name, setName] = useState(initial)
   const [value, setValue] = useState('')
 
   async function save() {
-    await api('secrets', { name, value })
+    const trimmed = name.trim()
+    await api('secrets', { name: trimmed, value })
     setValue('')
     await refresh()
+    onSave?.(trimmed)
     close()
     notify('Secret saved')
   }

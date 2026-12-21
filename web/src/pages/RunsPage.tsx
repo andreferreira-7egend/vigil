@@ -88,6 +88,12 @@ function RunDetailView({ run }: { run: Run }) {
   const current = run.steps[run.current_step]
   const isActive = run.status === 'running'
   const isPaused = run.status === 'waiting_review'
+  const stepProgress = step ? progress[`${run.id}:${step.step_index}`] : undefined
+  const stepVarEntries = step
+    ? Object.entries(step.vars).filter(
+        ([k, v]) => !(step.runner === 'shell' && k === 'stdout' && v === step.output_text),
+      )
+    : []
 
   async function sendCommand(action: string, payload: object) {
     await api(`runs/${run.id}/${action}`, payload)
@@ -138,6 +144,7 @@ function RunDetailView({ run }: { run: Run }) {
           >
             <i className={'dot ' + s.status} />
             {i + 1}. {s.name}
+            {s.settings.background && <small>{s.status}</small>}
           </button>
         ))}
       </div>
@@ -149,6 +156,32 @@ function RunDetailView({ run }: { run: Run }) {
             <Badge status={step.status} />
           </div>
 
+          {step.settings.join && (
+            <small>
+              {step.status === 'running' ? 'Waiting for' : 'Wait for'}{' '}
+              {step.settings.join.includes('*')
+                ? 'all outstanding steps'
+                : run.steps
+                    .filter((s) => step.settings.join?.includes(s.step_id))
+                    .map((s) => s.name)
+                    .join(', ')}
+            </small>
+          )}
+          {step.runner === 'send' && (
+            <small>
+              {step.vars.message_id ? 'Delivered to' : 'Destination'} {step.settings.host} ·{' '}
+              {step.settings.port}
+            </small>
+          )}
+          {step.runner === 'shell' && (
+            <small>
+              {step.settings.shell}
+              {step.vars.exit_code && ` · Exit ${step.vars.exit_code}`}
+              {step.settings.timeout_seconds &&
+                ` · ${formatDuration(step.settings.timeout_seconds)} timeout`}
+            </small>
+          )}
+
           {step.runner === 'wait' && step.status === 'running' && step.resume_at && (
             <WaitCountdown resumeAt={step.resume_at} />
           )}
@@ -157,24 +190,24 @@ function RunDetailView({ run }: { run: Run }) {
             <Transcript key={`${run.id}:${step.step_index}`} runId={run.id} step={step} />
           )}
 
-          {step.runner !== 'agent' &&
-            isActive &&
-            progress[run.id]?.step_index === step.step_index && <p>{progress[run.id].preview}</p>}
+          {step.runner !== 'agent' && isActive && stepProgress?.preview && (
+            <p>{stepProgress.preview}</p>
+          )}
 
           {step.route_note && <div className="hint">{step.route_note}</div>}
           {step.error && step.error !== run.error && <div className="alert">{step.error}</div>}
           {step.output_text && <OutputBlock text={step.output_text} />}
 
-          <details open={Object.keys(step.vars).length > 0 || (!!step.error && isPaused)}>
+          <details open={stepVarEntries.length > 0 || (!!step.error && isPaused)}>
             <summary>Step values</summary>
             <div className="stack slim">
-              {Object.entries(step.vars).map(([k, v]) => (
+              {stepVarEntries.map(([k, v]) => (
                 <div className="kv" key={k}>
                   <code>{k}</code>
                   <span>{v}</span>
                 </div>
               ))}
-              {!Object.keys(step.vars).length && <small>No variables recorded on this step.</small>}
+              {!stepVarEntries.length && <small>No variables recorded on this step.</small>}
               {step.result_file && <small>Result file · {step.result_file}</small>}
               {!isActive && (
                 <button
@@ -194,9 +227,15 @@ function RunDetailView({ run }: { run: Run }) {
             </div>
           </details>
 
-          {step.rendered_prompt && (
+          {step.rendered_prompt && (step.runner !== 'send' || !step.output_text) && (
             <details>
-              <summary>Rendered input</summary>
+              <summary>
+                {step.runner === 'shell'
+                  ? 'Command'
+                  : step.runner === 'send'
+                    ? 'Message'
+                    : 'Rendered input'}
+              </summary>
               <pre>{step.rendered_prompt}</pre>
             </details>
           )}

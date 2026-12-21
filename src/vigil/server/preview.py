@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from vigil.runner import build_run_context, render_step_prompt
+from vigil.parallel import join_result, join_targets, outstanding_steps
+from vigil.runner import build_run_context, render_step_input
 from vigil.sources import POLLERS
 from vigil.store import Store, StoredEvent, WorkflowRun, WorkflowStep
 from vigil.timeutil import utc_now_iso
 from vigil.workflow_spec import (
     build_decision_questions_payload,
-    map_fields,
     match_route,
     normalize_steps,
     render_jinja_template,
@@ -75,6 +76,7 @@ def _make_step_records(
         sample_out = ""
         if isinstance(sample_outputs, dict):
             sample_out = str(sample_outputs.get(s["id"]) or sample_outputs.get(str(idx + 1)) or "")
+        values = _sample_values(s["id"], sample_vars)
         records.append(
             WorkflowStep(
                 id=idx + 1,
@@ -102,7 +104,7 @@ def _make_step_records(
                 turn_number=1 if idx <= up_to_done else 0,
                 steering_note="",
                 result_file="",
-                vars=dict(sample_vars) if idx < up_to_done else {},
+                vars=values if idx < up_to_done else {},
                 route_note="",
                 output_text=sample_out,
                 error=None,
@@ -110,7 +112,26 @@ def _make_step_records(
                 finished_at=None,
             )
         )
+        step = records[-1]
+        if idx < up_to_done and (step.background or step.join):
+            text, variables = _simulate(step, records, sample_out, {}, values)
+            error = _failure(step, variables)
+            records[-1] = replace(
+                step,
+                output_text=text,
+                vars=variables,
+                status="failed" if error else "done",
+                error=error or None,
+            )
     return records
+
+
+def _sample_values(step_id: str, values: dict[str, str]) -> dict[str, str]:
+    prefix = f'step["{step_id}"].vars.'
+    return {
+        **{k: v for k, v in values.items() if not k.startswith("step[")},
+        **{k.removeprefix(prefix): v for k, v in values.items() if k.startswith(prefix)},
+    }
 
 
 def _validate_draft(
@@ -128,14 +149,28 @@ def _validate_draft(
             issues.append({"step_index": idx, "message": f"Step {idx + 1} must be an object"})
             continue
         try:
-            step_norm = normalize_steps([item])[0]
+            step_norm = normalize_steps([item], check_links=False)[0]
             parsed_steps.append(step_norm)
         except Exception as exc:
             issues.append({"step_index": idx, "message": str(exc)})
 
     if len(parsed_steps) == len(raw_steps):
-        # Preserve globally unique step IDs across the whole workflow
-        parsed_steps = normalize_steps(raw_steps)
+        try:
+            parsed_steps = normalize_steps(raw_steps)
+        except ValueError as exc:
+            return [], [
+                {
+                    "step_index": next(
+                        (
+                            i
+                            for i, s in enumerate(parsed_steps)
+                            if str(exc).startswith(s["name"] + ":")
+                        ),
+                        0,
+                    ),
+                    "message": str(exc),
+                }
+            ]
         for idx, s in enumerate(parsed_steps):
             for r_idx, rule in enumerate(s.get("routes") or []):
                 act = rule.get("action")
@@ -164,6 +199,54 @@ def _validate_draft(
     return parsed_steps, issues
 
 
+def _simulate(
+    step: WorkflowStep,
+    steps: list[WorkflowStep],
+    text: str,
+    inputs: dict[str, str],
+    values: dict[str, str],
+) -> tuple[str, dict[str, str]]:
+    if step.runner == "condition":
+        return text, inputs
+    if step.join:
+        output, joined, _ = join_result(join_targets(steps, step))
+        return output, joined
+    if step.runner == "wait":
+        return text, {}
+    if step.runner == "send":
+        return text, {"message_id": values.get("message_id") or "preview"}
+    if step.runner == "shell":
+        stdout = step.output_text or values.get("stdout") or f"[Simulated output of {step.name}]"
+        return stdout, {
+            "exit_code": values.get("exit_code") or "0",
+            "stdout": stdout,
+            "stderr": values.get("stderr", ""),
+        }
+    if step.runner == "decision":
+        suffix = {"noul": "_prob", "choice": "_conf", "score": "_norm"}
+        keys = [k for name, q in step.decisions.items() for k in (name, name + suffix[q["type"]])]
+    else:
+        keys = list(step.outputs)
+    return step.output_text or f"[Simulated output of {step.name}]", {
+        key: values[key] for key in keys if key in values
+    }
+
+
+def _failure(step: WorkflowStep, values: dict[str, str], rendered_prompt: str | None = None) -> str:
+    if rendered_prompt is not None and not rendered_prompt.strip():
+        if step.runner == "send":
+            return "The rendered Vigil message is empty"
+        if step.runner == "shell":
+            return "The rendered shell command is empty"
+    if step.settings.get("allow_failure"):
+        return ""
+    if step.runner == "shell" and values["exit_code"] != "0":
+        return f"Shell command exits with code {values['exit_code']}"
+    if step.join and values["failed_steps"]:
+        return f"Background steps failed: {values['failed_steps']}"
+    return ""
+
+
 def _trace_workflow(
     *,
     ev: StoredEvent,
@@ -176,10 +259,11 @@ def _trace_workflow(
     store: Store | None = None,
 ) -> dict[str, Any]:
     """Dry-run an entire workflow from step 0 up to `max_turns` without calling models."""
-    merged_vars = dict(sample_vars)
+    merged_vars = {k: v for k, v in sample_vars.items() if not k.startswith("step[")}
     outputs_by_idx: dict[int, str] = {}
     vars_by_idx: dict[int, dict[str, str]] = {}
     statuses_by_idx: dict[int, str] = {i: "pending" for i in range(len(parsed_steps))}
+    errors_by_idx: dict[int, str] = {}
     trace: list[dict[str, Any]] = []
 
     idx = 0
@@ -199,20 +283,16 @@ def _trace_workflow(
             sample_vars=merged_vars,
             sample_outputs=sample_outputs,
         )
-        # Apply live trace state onto records
-        live_records: list[WorkflowStep] = []
-        for rec in step_records:
-            out_val = outputs_by_idx.get(rec.step_index, rec.output_text)
-            live_records.append(
-                WorkflowStep(
-                    **{
-                        **{f: getattr(rec, f) for f in rec.__dataclass_fields__},
-                        "status": statuses_by_idx[rec.step_index],
-                        "output_text": out_val,
-                        "vars": vars_by_idx.get(rec.step_index, {}),
-                    }
-                )
+        live_records = [
+            replace(
+                rec,
+                status=statuses_by_idx[i],
+                output_text=outputs_by_idx.get(i, rec.output_text if i == idx else ""),
+                vars=vars_by_idx.get(i, {}),
+                error=errors_by_idx.get(i) or None,
             )
+            for i, rec in enumerate(step_records)
+        ]
 
         fake_run = WorkflowRun(
             id=0,
@@ -239,7 +319,7 @@ def _trace_workflow(
             if target_step.runner == "agent" and target_step.outputs
             else None
         )
-        rendered_prompt = render_step_prompt(
+        rendered_prompt, inputs = render_step_input(
             event=ev,
             run=fake_run,
             step=target_step,
@@ -248,32 +328,20 @@ def _trace_workflow(
             store=store,
         )
 
-        mapped: dict[str, str] = {}
-        step_vars: dict[str, str] = {}
-        if target_step.runner == "condition":
-            ctx, _ = build_run_context(
-                event=ev, run=fake_run, up_to_step=idx, steering=cur_steering, store=store
-            )
-            mapped = map_fields(target_step.settings, ctx)
-            step_vars = dict(mapped)
-            merged_vars.update(mapped)
-        elif target_step.runner == "decision":
-            for qname in target_step.decisions:
-                if qname in merged_vars:
-                    step_vars[qname] = merged_vars[qname]
-        elif target_step.runner == "agent":
-            for oname in target_step.outputs:
-                if oname in merged_vars:
-                    step_vars[oname] = merged_vars[oname]
-
-        step_output = (
-            rendered_prompt
-            if target_step.runner in ("condition", "wait")
-            else (target_step.output_text or f"[Simulated output of {target_step.name}]")
+        step_output, step_vars = _simulate(
+            target_step,
+            live_records,
+            rendered_prompt,
+            inputs,
+            _sample_values(target_step.step_id, sample_vars),
         )
+        failure = _failure(target_step, step_vars, rendered_prompt)
+        if not target_step.background:
+            merged_vars.update(step_vars)
         outputs_by_idx[idx] = step_output
         vars_by_idx[idx] = step_vars
-        statuses_by_idx[idx] = "done"
+        statuses_by_idx[idx] = "failed" if failure else "done"
+        errors_by_idx[idx] = failure
 
         route_ctx, _ = build_run_context(
             event=ev,
@@ -321,7 +389,19 @@ def _trace_workflow(
         else:
             trace_note = ""
 
-        if target_step.pause_after or (target_step.runner == "wait" and not wait_secs):
+        if target_step.join:
+            names = ", ".join(s.name for s in join_targets(live_records, target_step))
+            trace_note = f"Wait for {names}" if names else "No outstanding steps"
+        if target_step.background and idx + 1 < len(parsed_steps) and turns < max_turns:
+            trace_note = "Start in background and continue immediately"
+            if failure:
+                trace_note += f" · {failure}"
+        elif failure:
+            stop_reason = "failed"
+            trace_action = "failed"
+            trace_ev_status = final_event_status = "failed"
+            trace_note = failure
+        elif target_step.needs_review:
             matched_info = {"action": "pause", "when": "review", "target": ""}
             stop_reason = "waiting_review"
             trace_action = "pause"
@@ -368,6 +448,18 @@ def _trace_workflow(
                     trace_target_label = parsed_steps[next_idx]["name"]
                     next_steering = rendered_fb
 
+        if (stop_reason or next_idx >= len(parsed_steps) or next_idx <= idx) and not failure:
+            pending = outstanding_steps(live_records, idx)
+            failed = [
+                s.name
+                for s in pending.values()
+                if s.status == "failed"
+                and not ("*" in target_step.join or s.step_id in target_step.join)
+            ]
+            if failed:
+                stop_reason = trace_action = final_event_status = trace_ev_status = "failed"
+                trace_note = "Background steps failed: " + ", ".join(failed)
+
         questions_payload = (
             build_decision_questions_payload(target_step.decisions)
             if target_step.runner == "decision" and target_step.decisions
@@ -380,7 +472,9 @@ def _trace_workflow(
                 "step_id": target_step.step_id,
                 "step_name": target_step.name,
                 "runner": target_step.runner,
-                "mapped": mapped,
+                "mapped": inputs if target_step.runner == "condition" else {},
+                "inputs": inputs if target_step.runner != "condition" else {},
+                "joined_output": step_output if target_step.join else None,
                 "rendered_prompt": rendered_prompt,
                 "questions_payload": questions_payload,
                 "matched_route": matched_info,
@@ -404,6 +498,9 @@ def _trace_workflow(
             final_event_status = "done"
             final_output = step_output
             break
+        if next_idx > idx + 1:
+            for skipped in range(idx + 1, next_idx):
+                statuses_by_idx[skipped] = "skipped"
         idx = next_idx
         cur_steering = next_steering
     else:
@@ -475,6 +572,11 @@ def preview_workflow(
             sample_vars=sample_vars,
             sample_outputs=raw_prev_outputs if isinstance(raw_prev_outputs, dict) else {},
         )
+        for earlier in step_records[:step_index]:
+            if earlier.join:
+                sample_vars.update(earlier.vars)
+        sample_vars_for_step = _sample_values(step_records[step_index].step_id, sample_vars)
+        sample_vars = {k: v for k, v in sample_vars.items() if not k.startswith("step[")}
         fake_run = WorkflowRun(
             id=0,
             event_id=ev.id,
@@ -500,7 +602,7 @@ def preview_workflow(
             if target_step.runner == "agent" and target_step.outputs
             else None
         )
-        rendered_prompt = render_step_prompt(
+        rendered_prompt, inputs = render_step_input(
             event=ev,
             run=fake_run,
             step=target_step,
@@ -514,20 +616,29 @@ def preview_workflow(
             else None
         )
 
-        mapped: dict[str, str] = {}
-        if target_step.runner == "condition":
-            ctx, _ = build_run_context(
-                event=ev, run=fake_run, up_to_step=step_index, store=active_store
-            )
-            mapped = map_fields(target_step.settings, ctx)
-            sample_vars.update(mapped)
+        step_output, step_vars = _simulate(
+            target_step,
+            step_records,
+            rendered_prompt,
+            inputs,
+            sample_vars_for_step,
+        )
+        failure = _failure(target_step, step_vars, rendered_prompt)
+        sample_vars.update(step_vars)
 
         matched_route: dict[str, Any] | None = None
         reviewed = bool(body.get("reviewed"))
-        if not reviewed and (
-            target_step.pause_after
-            or (target_step.runner == "wait" and not target_step.settings.get("seconds"))
-        ):
+        if failure:
+            return {
+                "valid": True,
+                "mode": "step",
+                "issues": [],
+                "failure": failure,
+                "rendered_prompt": rendered_prompt,
+                "joined_output": step_output if target_step.join else None,
+                "inputs": inputs,
+            }
+        if not reviewed and target_step.needs_review:
             matched_route = {"action": "pause", "when": "review"}
         elif target_step.routes:
             route_ctx, _ = build_run_context(
@@ -538,12 +649,8 @@ def preview_workflow(
                 result_file=str(sample_handoff) if sample_handoff else "",
                 current_step_override={
                     "step_index": step_index,
-                    "output_text": (
-                        rendered_prompt
-                        if target_step.runner in ("condition", "wait")
-                        else target_step.output_text
-                    ),
-                    "vars": sample_vars,
+                    "output_text": step_output,
+                    "vars": step_vars,
                     "status": "done",
                 },
                 run_vars_override=sample_vars,
@@ -567,7 +674,9 @@ def preview_workflow(
         "issues": [],
         "mode": "step",
         "rendered_prompt": rendered_prompt,
+        "joined_output": step_output if target_step.join else None,
         "questions_payload": questions_payload,
-        "mapped": mapped,
+        "mapped": inputs if target_step.runner == "condition" else {},
+        "inputs": inputs if target_step.runner != "condition" else {},
         "matched_route": matched_route,
     }

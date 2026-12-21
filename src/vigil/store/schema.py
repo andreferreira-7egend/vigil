@@ -317,6 +317,20 @@ class WorkflowStep:
     settings: dict[str, Any] = field(default_factory=dict)
     resume_at: str | None = None
 
+    @property
+    def background(self) -> bool:
+        return bool(self.settings.get("background"))
+
+    @property
+    def join(self) -> list[str]:
+        return list(self.settings.get("join", [])) if self.runner == "wait" else []
+
+    @property
+    def needs_review(self) -> bool:
+        return self.pause_after or (
+            self.runner == "wait" and not self.settings.get("seconds") and not self.join
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,

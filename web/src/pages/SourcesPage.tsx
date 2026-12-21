@@ -201,7 +201,7 @@ function SourceEditorModal({ schema, close }: { schema: SourceSchema; close: () 
               setCheck(await api('doctor', { source: schema.name, draft: draftPayload }))
             }
           >
-            Test connection
+            {schema.push ? 'Check settings' : 'Test connection'}
           </Action>
           <Action run={save}>Save source</Action>
         </>
@@ -209,20 +209,27 @@ function SourceEditorModal({ schema, close }: { schema: SourceSchema; close: () 
     >
       <div className="stack">
         <p>{schema.description}</p>
+        {state.source_errors[schema.name] && (
+          <p className="alert">{state.source_errors[schema.name]}</p>
+        )}
         <div className="stack tight">
           <Toggle
             label="Enable source"
             checked={Boolean(config.enabled)}
             change={(v) => setField('enabled', v)}
           />
-          <small>Watch this source for new items and include it in inbox checks.</small>
+          <small>
+            {schema.push
+              ? 'Start listening as soon as you save this source.'
+              : 'Watch this source for new items and include it in inbox checks.'}
+          </small>
         </div>
 
         <Field
           label="When a new item arrives"
           hint={
             trigger
-              ? 'New items automatically start this workflow. Agents can execute commands and edit files without asking.'
+              ? 'New items start this workflow automatically. Actions can run commands, edit files and send messages without asking.'
               : 'Items arrive as Pending in your Inbox until you run a workflow manually.'
           }
         >
@@ -298,7 +305,9 @@ export function SourcesPage() {
   const { state, refresh } = useApp()
   const [editing, setEditing] = useState<SourceSchema>()
   const { poller, settings } = state
-  const anyEnabled = state.source_schemas.some((s) => Boolean(settings.sources[s.name]?.enabled))
+  const anyEnabled = state.source_schemas.some(
+    (s) => !s.push && Boolean(settings.sources[s.name]?.enabled),
+  )
 
   return (
     <>
@@ -318,6 +327,7 @@ export function SourcesPage() {
                 ? state.workflows.find((w) => w.slug === triggerSlug)?.label || triggerSlug
                 : 'Manual'
               const status = poller.last_summary.sources?.[schema.name]
+              const error = status?.error || state.source_errors[schema.name]
               return (
                 <button
                   type="button"
@@ -332,15 +342,12 @@ export function SourcesPage() {
                     {schema.label}
                     <small>
                       {triggerLabel}
+                      {schema.push && cfg.enabled && !error ? ' · Listening' : ''}
                       {status && !status.error ? ` · ${status.inserted} new` : ''}
                     </small>
                   </span>
-                  <span
-                    className={
-                      'badge ' + (status?.error ? 'failed' : cfg.enabled ? 'done' : '')
-                    }
-                  >
-                    {status?.error ? 'Check connection' : cfg.enabled ? 'Enabled' : 'Disabled'}
+                  <span className={'badge ' + (error ? 'failed' : cfg.enabled ? 'done' : '')}>
+                    {error ? 'Check connection' : cfg.enabled ? 'Enabled' : 'Disabled'}
                   </span>
                   <ChevronRight />
                 </button>

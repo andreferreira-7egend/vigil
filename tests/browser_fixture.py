@@ -400,7 +400,11 @@ def main() -> None:
         patch.object(POLLERS["slack"], "doctor", fake_slack_doctor),
         patch(
             "vigil.catalog.shutil.which",
-            side_effect=lambda name: "/mock/codex" if name == "codex" else None,
+            side_effect=lambda name: {
+                "codex": "/mock/codex",
+                "sh": "/bin/sh",
+                "bash": "/bin/bash",
+            }.get(name),
         ),
         patch(
             "vigil.server.handlers.provider_catalog",

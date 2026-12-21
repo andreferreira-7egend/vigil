@@ -19,7 +19,7 @@ export type AppContextValue = {
   resolvedTheme: ResolvedTheme
   setTheme: (mode: ThemeMode) => void
   toggleTheme: () => void
-  progress: Record<number, StepProgress>
+  progress: Record<string, StepProgress>
   transcripts: Record<string, TranscriptPayload>
 }
 

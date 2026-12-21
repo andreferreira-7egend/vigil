@@ -1,4 +1,4 @@
-import { Bot, GitFork, Sparkles, Timer, type LucideIcon } from 'lucide-react'
+import { Bot, GitFork, Send, Sparkles, SquareTerminal, Timer, type LucideIcon } from 'lucide-react'
 import { pretty, sourceLabel } from '../api'
 import type { AppState, Route, RouteAction, Runner, SourceSchema, Step, Workflow } from '../types'
 
@@ -18,6 +18,18 @@ export const STEP_TYPES: Record<
     color: 'gray',
     hint: 'Give a task to a Conclave agent',
   },
+  send: {
+    title: 'Send message',
+    icon: Send,
+    color: 'blue',
+    hint: 'Deliver text or a step’s output to another Vigil',
+  },
+  shell: {
+    title: 'Shell',
+    icon: SquareTerminal,
+    color: 'gray',
+    hint: 'Run a command and capture its output',
+  },
   condition: {
     title: 'Condition',
     icon: GitFork,
@@ -28,7 +40,7 @@ export const STEP_TYPES: Record<
     title: 'Wait',
     icon: Timer,
     color: 'amber',
-    hint: 'Pause for human review or a durable delay',
+    hint: 'Wait for background steps, review or a delay',
   },
 }
 
@@ -74,7 +86,7 @@ export function eventFieldLabels(schemas: SourceSchema[]): Record<string, string
     for (const f of schema.fields) {
       const m = /^\{\{\s*([\w.]+)\s*\}\}$/.exec(f.template.trim())
       if (m) {
-        out[m[1]] = `${schema.label} · ${f.label}`
+        out[m[1]] = out[m[1]] ? pretty(f.key) : `${schema.label} · ${f.label}`
       }
     }
   }
@@ -114,39 +126,83 @@ export function stepTargetIndex(steps: Step[], target?: string): number {
   return -1
 }
 
-export function workflowVariables(steps: Step[]): Record<string, string[]> {
-  const result: Record<string, string[]> = {}
+export function outstandingSteps(steps: Step[]): Step[] {
+  let pending: Step[] = []
   for (const step of steps) {
-    for (const q of step.decisions) {
-      if (!q.name.trim()) continue
-      result[q.name] =
-        q.type === 'noul'
-          ? ['true', 'false']
-          : q.type === 'choice'
-            ? q.choices.map(([k]) => k).filter(Boolean)
-            : []
-      result[q.name + { noul: '_prob', choice: '_conf', score: '_norm' }[q.type]] = []
+    if (step.background) pending.push(step)
+    if (step.join) {
+      pending = step.join.includes('*') ? [] : pending.filter((s) => !step.join?.includes(s.id))
     }
-    for (const o of step.outputs) {
-      if (!o.name.trim()) continue
-      result[o.name] =
-        o.type === 'enum' ? o.values.map((v) => v.trim()).filter(Boolean) : []
-    }
-    for (const [key] of step.fields) {
-      if (key.trim()) result[key.trim()] = []
-    }
+  }
+  return pending
+}
+
+export function availableSteps(steps: Step[]): Step[] {
+  const pending = new Set(outstandingSteps(steps))
+  return steps.filter((s) => !pending.has(s))
+}
+
+export function outputKey(step: Step) {
+  return `step[${JSON.stringify(step.id)}].output`
+}
+
+function stepVariables(step: Step): Record<string, string[]> {
+  const result: Record<string, string[]> = {}
+  if (step.join) {
+    result.join_status = ['done', 'failed']
+    result.failed_steps = []
+  }
+  if (step.runner === 'shell') {
+    result.exit_code = []
+    result.stdout = []
+    result.stderr = []
+  }
+  if (step.runner === 'send') result.message_id = []
+  for (const q of step.decisions) {
+    if (!q.name.trim()) continue
+    result[q.name] =
+      q.type === 'noul'
+        ? ['true', 'false']
+        : q.type === 'choice'
+          ? q.choices.map(([k]) => k).filter(Boolean)
+          : []
+    result[q.name + { noul: '_prob', choice: '_conf', score: '_norm' }[q.type]] = []
+  }
+  for (const o of step.outputs) {
+    if (!o.name.trim()) continue
+    result[o.name] = o.type === 'enum' ? o.values.map((v) => v.trim()).filter(Boolean) : []
+  }
+  for (const [key] of step.fields) {
+    if (key.trim()) result[key.trim()] = []
   }
   return result
 }
 
-export function conditionFields(
-  steps: Step[],
-  schemas: SourceSchema[],
-): Record<string, string[]> {
+export function workflowVariables(steps: Step[]): Record<string, string[]> {
+  return Object.fromEntries(
+    steps.filter((s) => !s.background).flatMap((s) => Object.entries(stepVariables(s))),
+  )
+}
+
+export function branchFields(steps: Step[], simulate = false): Record<string, string[]> {
+  const fields: Record<string, string[]> = {}
+  for (const step of simulate ? steps : availableSteps(steps)) {
+    if (!step.background) continue
+    const base = `step[${JSON.stringify(step.id)}]`
+    if (!simulate) fields[base + '.status'] = ['done', 'failed', 'skipped']
+    for (const [key, values] of Object.entries(stepVariables(step))) {
+      fields[base + '.vars.' + key] = values
+    }
+  }
+  return fields
+}
+
+export function conditionFields(steps: Step[], schemas: SourceSchema[]): Record<string, string[]> {
   const vars = workflowVariables(steps)
   const schemaFields = eventFieldLabels(schemas)
   return {
     ...Object.fromEntries(Object.entries(vars).map(([k, v]) => ['vars.' + k, v])),
+    ...branchFields(steps),
     ...Object.fromEntries(Object.keys(schemaFields).map((k) => [k, []])),
     'event.source': schemas.map((s) => s.name),
     prev_output: [],
@@ -166,7 +222,9 @@ export const RULE_OPS: Record<string, string> = {
   'not in': 'does not contain',
 }
 
-export function conditionFieldName(key: string, schemas: SourceSchema[]): string {
+export function conditionFieldName(key: string, schemas: SourceSchema[], steps: Step[]): string {
+  const branch = /^step\["([\w-]+)"\]\.(?:vars\.)?(\w+)$/.exec(key)
+  if (branch) return `${stepTargetLabel(steps, branch[1])} · ${pretty(branch[2])}`
   const baseLabels: Record<string, string> = {
     ...eventFieldLabels(schemas),
     prev_output: 'Latest output',
@@ -185,10 +243,10 @@ export function parseRule(when: string, steps: Step[], schemas: SourceSchema[]) 
   if (!when || when === 'always') return { key: 'always', op: '==', val: '' }
   const test = when.trim()
   const match =
-    /^([\w.]+)(?:\s*\|\s*float)?\s*(==|!=|>=|<=|>|<)\s*("(?:[^"\\]|\\.)*"|'[^']*'|-?\d+(?:\.\d+)?)$/.exec(
+    /^((?:step\["[\w-]+"\])?[\w.]+)(?:\s*\|\s*float)?\s*(==|!=|>=|<=|>|<)\s*("(?:[^"\\]|\\.)*"|'[^']*'|-?\d+(?:\.\d+)?)$/.exec(
       test,
     )
-  const contains = /^("(?:[^"\\]|\\.)*") (in|not in) ([\w.]+)$/.exec(test)
+  const contains = /^("(?:[^"\\]|\\.)*") (in|not in) ((?:step\["[\w-]+"\])?[\w.]+)$/.exec(test)
   if (match || contains) {
     const [, raw, op, value] = match ?? ['', contains![3], contains![2], contains![1]]
     const key =
@@ -221,7 +279,7 @@ export function ruleLabel(route: Route, steps: Step[], schemas: SourceSchema[]):
       const { key, op, val } = parseRule(part, steps, schemas)
       if (key === 'custom') return val
       if (key === 'always') return 'Otherwise'
-      const name = conditionFieldName(key, schemas)
+      const name = conditionFieldName(key, schemas, steps)
       if (op === '==' && val === 'true') return `${name} is Yes`
       if (op === '==' && val === 'false') return `${name} is No`
       if (op === '!=' && val === 'true') return `${name} is not Yes`

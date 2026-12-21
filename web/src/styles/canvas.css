@@ -31,6 +31,7 @@
 .scroll-space {
   min-height: 100%;
   min-width: 100%;
+  width: max-content;
   display: flex;
   justify-content: center;
   padding: clamp(38px, 7vh, 88px) 36px 28px;
@@ -88,6 +89,9 @@
 }
 
 .node small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
   margin-top: 2px;
   letter-spacing: -0.01em;
@@ -108,6 +112,7 @@
 }
 
 .node-main {
+  min-width: 0;
   align-self: stretch;
   flex: 1;
   padding-left: 15px;
@@ -327,6 +332,47 @@
 
 .branch-name.loop .dot {
   background: var(--blue-fg);
+}
+
+.parallel-group {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 18px;
+  background: var(--bg-soft);
+}
+
+.parallel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+}
+
+.parallel-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 580;
+}
+
+.parallel-actions {
+  --w: var(--lane-width);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: calc(3 * var(--w) + 28px);
+  gap: 14px;
+}
+
+@media (max-width: 800px) {
+  .parallel-actions {
+    max-width: calc(2 * var(--w) + 14px);
+  }
 }
 
 .routes-stack {

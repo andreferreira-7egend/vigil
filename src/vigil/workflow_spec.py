@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from collections.abc import Sequence
@@ -11,13 +12,16 @@ from typing import Any
 from jinja2 import ChainableUndefined, meta
 from jinja2.sandbox import SandboxedEnvironment
 
+from vigil.config import VigilConfig, validate_secret_name
+from vigil.shell import SHELLS, shellquote
+
 _VAR_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _STEP_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _SLUG_STRIP_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 _VALID_VAR_TYPES = frozenset({"enum", "text"})
 _VALID_DECISION_TYPES = frozenset({"noul", "choice", "score"})
-_VALID_RUNNERS = frozenset({"condition", "decision", "agent", "wait"})
+_VALID_RUNNERS = frozenset({"condition", "decision", "agent", "wait", "shell", "send"})
 _RUNNER_ALIASES = {"conclave": "agent", "gemini_decision": "decision"}
 _VALID_ACTIONS = frozenset({"next", "pause", "goto", "workflow", "exit"})
 _ACTION_ALIASES = {"pipeline": "workflow"}
@@ -28,6 +32,7 @@ _RESERVED_CTX_KEYS = frozenset(
         "conversation",
         "event",
         "event_context",
+        "event_message",
         "max_turns",
         "prev_output",
         "previous_messages",
@@ -67,6 +72,7 @@ def _safe_lower(value: Any) -> str:
 
 _JINJA_ENV.filters["float"] = _safe_float
 _JINJA_ENV.filters["lower"] = _safe_lower
+_JINJA_ENV.filters["shellquote"] = shellquote
 
 
 def validate_template_syntax(template_source: str) -> None:
@@ -91,7 +97,6 @@ def validate_condition_syntax(expr: str) -> None:
 
 
 def normalize_runner(raw: Any) -> str:
-    """Normalize step runner into canonical `condition | decision | agent | wait`."""
     runner = str(raw or "agent").strip().lower()
     runner = _RUNNER_ALIASES.get(runner, runner)
     if runner not in _VALID_RUNNERS:
@@ -247,6 +252,52 @@ def normalize_settings(runner: str, raw: Any) -> dict[str, Any]:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError("Step settings must be an object")
+    for key in ("background", "allow_failure"):
+        if key in raw and not isinstance(raw[key], bool):
+            raise ValueError(f"{key} must be true or false")
+    if runner == "shell":
+        shell = str(raw.get("shell", "sh")).strip()
+        if shell not in SHELLS:
+            raise ValueError("Choose a supported shell")
+        timeout = int(raw.get("timeout_seconds", 60))
+        if not 1 <= timeout <= 86400:
+            raise ValueError("Shell timeout must be between 1 and 86400 seconds")
+        stdin = str(raw.get("stdin") or "")
+        validate_template_syntax(stdin)
+        return {
+            "shell": shell,
+            "stdin": stdin,
+            "timeout_seconds": timeout,
+            "allow_failure": bool(raw.get("allow_failure", False)),
+        }
+    if runner == "send":
+        host = str(raw.get("host") or "").strip()
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if len(host) > 253 or not all(
+                re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in host.split(".")
+            ):
+                raise ValueError("Enter the receiving Vigil’s IP or hostname") from None
+        port = int(raw.get("port", VigilConfig().port))
+        if not 1 <= port <= 65535:
+            raise ValueError("Message port must be between 1 and 65535")
+        token_name = str(raw.get("token_name") or "").strip()
+        if token_name:
+            validate_secret_name(token_name)
+        sender = str(raw.get("sender") or "").strip()
+        if len(sender) > 100 or any(c in sender for c in "\n\r\0"):
+            raise ValueError("Use a single-line sender name up to 100 characters")
+        thread = str(raw.get("thread") or "")
+        validate_template_syntax(thread)
+        return {
+            "host": host,
+            "port": port,
+            "token_name": token_name,
+            "sender": sender,
+            "thread": thread,
+        }
     if runner == "condition":
         fields = raw.get("fields", {})
         if not isinstance(fields, dict):
@@ -267,6 +318,21 @@ def normalize_settings(runner: str, raw: Any) -> dict[str, Any]:
             )
         return {"fields": cleaned_fields}
     if runner == "wait":
+        join = raw.get("join")
+        if join is not None:
+            if (
+                not isinstance(join, list)
+                or not join
+                or not all(isinstance(t, str) and t for t in join)
+                or ("*" in join and join != ["*"])
+            ):
+                raise ValueError("Choose background steps to wait for")
+            if raw.get("seconds") or raw.get("refresh_context"):
+                raise ValueError("Choose either background steps or a timer for this Wait")
+            return {
+                "join": list(dict.fromkeys(join)),
+                "allow_failure": bool(raw.get("allow_failure")),
+            }
         seconds = int(raw.get("seconds", 0))
         if not 0 <= seconds <= 86400:
             raise ValueError("Wait time must be between 0 and 86400 seconds")
@@ -378,7 +444,7 @@ def normalize_decisions(raw: Any) -> dict[str, dict[str, Any]]:
     return normalized
 
 
-def normalize_steps(raw_steps: Any) -> list[dict[str, Any]]:
+def normalize_steps(raw_steps: Any, *, check_links: bool = True) -> list[dict[str, Any]]:
     """Validate and canonicalize a list of workflow step definitions."""
     from conclave import HARNESSES
 
@@ -415,18 +481,34 @@ def normalize_steps(raw_steps: Any) -> list[dict[str, Any]]:
         effort = str(item.get("effort") or "").strip() or None
         cwd = str(item.get("cwd") or "").strip() or None
         prompt_val = str(item.get("prompt") or item.get("prompt_template") or "")
+        if runner == "shell" and not prompt_val.strip():
+            raise ValueError(f"{name}: enter a shell command")
+        if runner == "send" and not prompt_val.strip():
+            has_previous = any(not s["settings"].get("background") for s in normalized)
+            prompt_val = "{{ prev_output }}" if has_previous else "{{ event_message }}"
         validate_template_syntax(prompt_val)
         outputs = normalize_outputs(item.get("outputs"))
         decisions = normalize_decisions(item.get("decisions"))
         if runner == "decision" and not decisions:
             raise ValueError(f"{name}: add at least one decision question")
 
+        raw_settings = item.get("settings")
+        settings = normalize_settings(runner, raw_settings)
+        if raw_settings and raw_settings.get("background"):
+            if runner in {"wait", "condition"} or item.get("routes") or item.get("pause_after"):
+                raise ValueError(f"{name}: route or pause at a Wait step after background work")
+            settings["background"] = True
+        if check_links and settings.get("join"):
+            prior = {s["id"] for s in normalized if s["settings"].get("background")}
+            if not prior or set(settings["join"]) - prior - {"*"}:
+                raise ValueError(f"{name}: choose earlier background steps to wait for")
+
         normalized.append(
             {
                 "id": step_id,
                 "name": name,
                 "runner": runner,
-                "settings": normalize_settings(runner, item.get("settings")),
+                "settings": settings,
                 "harness": harness,
                 "model": model,
                 "effort": effort,

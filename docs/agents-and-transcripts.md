@@ -2,6 +2,21 @@
 
 Agent steps delegate autonomous coding and investigation tasks to [agent-conclave](https://pypi.org/project/agent-conclave/) harnesses (`claude`, `codex`, `opencode`, `agy`).
 
+## Installation
+
+`uv run vigil serve` installs the project dependencies, including `agent-conclave`. Vigil calls `conclave.state` directly to start, resume, monitor and cancel a child. Install and sign in to a supported harness separately and make its executable available on the server’s `PATH`. **Models → Agent harnesses** shows which executables Vigil can find.
+
+Vigil never runs `conclave install`. That command integrates Conclave with interactive sessions for the harnesses found on `PATH`. For a persistent user installation, use a stable tool environment so the links survive recreating a project virtual environment.
+
+```bash
+uv tool install agent-conclave
+conclave install
+```
+
+Conclave 0.3 links the skill into the relevant skills directories for Codex, OpenCode, Claude Code and Antigravity CLI. It also links the OpenCode plugin and sets Claude Code’s `crossSessionInbound` to `accept` if the setting is absent. This affects other Claude Code sessions for that user. Existing explicit values are preserved. Run the command only if you want those integrations.
+
+Vigil-to-Vigil messaging uses a separate [message receiver](sources.md#vigil-messages-vigil). It requires neither an agent session nor the Conclave install command.
+
 ## Harness Detection & Dynamic Model Catalog (`catalog.py`)
 
 - **Detection**: checks local `PATH` for each harness executable. Users can draft and save workflows targeting uninstalled harnesses (the API returns non-blocking `warnings`), while live runs require the executable to be installed.

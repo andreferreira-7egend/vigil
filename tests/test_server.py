@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import tempfile
 import threading
 import time
@@ -15,6 +16,8 @@ from unittest.mock import patch
 
 from conclave import state as conclave_state
 
+from vigil.config import load_config
+from vigil.messages import send_message
 from vigil.runner import ProgressCallback
 from vigil.server import DashboardApp
 from vigil.sources.base import PollEvent
@@ -41,6 +44,196 @@ def _http_json(
 
 
 class DashboardServerTest(unittest.TestCase):
+    def test_vigil_message_source_lifecycle_and_round_trip(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        prompts: list[str] = []
+
+        def fake_agent(run: WorkflowRun, step: WorkflowStep, message: str, *args: Any) -> str:
+            prompts.append(message)
+            return "Reviewed by the agent"
+
+        def start(name: str) -> tuple[DashboardApp, str]:
+            app = DashboardApp(
+                config_path=root / name / "config.toml",
+                port=0,
+                step_executor=fake_agent,
+            )
+            host, port = app.bind()
+            thread = threading.Thread(target=app.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join, 5)
+            self.addCleanup(app.shutdown)
+            return app, f"http://{host}:{port}"
+
+        def post(url: str, path: str, body: dict[str, Any], status: int = 200) -> Any:
+            code, data = _http_json(url, "/api/" + path, method="POST", body=body)
+            self.assertEqual(code, status, data)
+            return data
+
+        def enable(url: str, **settings: Any) -> int:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = int(sock.getsockname()[1])
+            post(url, "config", {"updates": {"vigil": {"enabled": True, "port": port, **settings}}})
+            return port
+
+        sender, a = start("a")
+        receiver, b = start("b")
+        self.assertIsNone(sender.messages.server)
+        self.assertIsNone(receiver.messages.server)
+        port_a = enable(a)
+        key = "test-shared-key"
+        post(b, "config", {"updates": {"vigil": {"enabled": True, "require_token": True}}}, 400)
+        post(b, "secrets", {"name": "VIGIL_TOKEN", "value": key})
+        port_b = enable(b, require_token=True)
+        post(
+            b,
+            "workflows",
+            {
+                "slug": "reply",
+                "steps": [
+                    {"runner": "agent", "harness": "codex", "prompt": "{{ event.payload.text }}"},
+                    {"runner": "send", "settings": {"host": "127.0.0.1", "port": port_a}},
+                ],
+            },
+        )
+        post(b, "config", {"updates": {"server.triggers": {"vigil": "reply"}}})
+        settings = {
+            "host": "127.0.0.1",
+            "port": port_b,
+            "sender": "Desk",
+            "thread": "report",
+            "token_name": "PEER_TOKEN",
+        }
+        cfg = load_config(sender.config_path)
+        with Store(sender.db_path) as store:
+            store.record_events(
+                [PollEvent("github", "id", "mention", "Review", "2026-01-01T00:00:00Z")]
+            )
+            source_event = store.list_events()[0]
+        with self.assertRaisesRegex(RuntimeError, "PEER_TOKEN"):
+            send_message(cfg, settings, "hello", "report", source_event)
+        post(a, "secrets", {"name": "PEER_TOKEN", "value": "wrong"})
+        with self.assertRaisesRegex(RuntimeError, "token"):
+            send_message(cfg, settings, "hello", "report", source_event)
+        with socket.create_connection(("127.0.0.1", port_b), timeout=1) as conn:
+            conn.sendall(b"GET /api/state HTTP/1.1\r\n\r\n")
+            self.assertEqual(conn.recv(256), b"REJECTED\n")
+        with Store(receiver.db_path) as store:
+            self.assertEqual(store.list_events(), [])
+        post(a, "secrets", {"name": "PEER_TOKEN", "value": key})
+        post(
+            a,
+            f"events/{source_event.id}/runs",
+            {
+                "steps": [
+                    {"runner": "send", "settings": settings, "prompt": "{{ event.title }} this"}
+                ]
+            },
+            201,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with Store(receiver.db_path) as store:
+                runs = store.list_runs(status="completed")
+                if runs:
+                    break
+            time.sleep(0.02)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(prompts, ["Review this"])
+        self.assertEqual(runs[0].steps[1].rendered_prompt, "Reviewed by the agent")
+        with Store(sender.db_path) as store:
+            reply = store.list_events(source="vigil")[0]
+            self.assertEqual(reply.status, "pending")
+            self.assertEqual(reply.payload["text"], "Reviewed by the agent")
+            self.assertEqual(reply.payload["hops"], 2)
+            self.assertEqual(reply.conversation_key, "vigil:report")
+            self.assertEqual(reply.external_id, runs[0].vars["message_id"])
+        with Store(receiver.db_path) as store:
+            item = store.list_events()[0]
+            self.assertEqual(item.author, "Desk")
+            self.assertEqual(item.payload["messages"][0]["text"], "Review this")
+            self.assertEqual(item.status, "done")
+            self.assertNotIn(key, json.dumps(item.to_dict()))
+        self.assertNotIn(key, json.dumps(sender.state_payload()))
+        self.assertNotIn(key, json.dumps(receiver.state_payload()))
+        self.assertNotIn(key, json.dumps(runs[0].to_dict()))
+
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            post(b, "config", {"updates": {"vigil": {"port": taken.getsockname()[1]}}}, 400)
+            self.assertEqual(load_config(receiver.config_path).vigil.port, port_b)
+        post(b, "secrets", {"name": "VIGIL_TOKEN", "remove": True})
+        with self.assertRaisesRegex(RuntimeError, "token"):
+            send_message(cfg, settings, "hello", "report", source_event)
+        post(b, "config", {"updates": {"vigil": {"enabled": False}}})
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port_b), timeout=1)
+        self.assertIsNone(receiver.messages.server)
+
+        post(a, "config", {"updates": {"vigil": {"host": "0.0.0.0", "port": port_a}}})
+        self.assertIsNotNone(sender.messages.server)
+        assert sender.messages.server is not None
+        self.assertEqual(sender.messages.server.address, ("0.0.0.0", port_a))
+        post(a, "config", {"updates": {"vigil": {"host": "127.0.0.1", "port": port_a}}})
+        self.assertEqual(sender.messages.server.address, ("127.0.0.1", port_a))
+
+        local = {**settings, "port": port_a, "token_name": ""}
+        http_port = int(a.rsplit(":", 1)[1])
+        with self.assertRaisesRegex(RuntimeError, "Unexpected response"):
+            send_message(cfg, {**local, "port": http_port}, "hello", "group", source_event)
+        with self.assertRaisesRegex(ValueError, "single line"):
+            send_message(cfg, local, "hello", "bad\nthread", source_event)
+        post(a, "config", {"updates": {"vigil": {"debounce_seconds": 30}}})
+        with patch("vigil.messages.uuid.uuid4") as generate:
+            generate.return_value.hex = "a" * 32
+            for _ in range(2):
+                send_message(cfg, local, "first", "group", source_event)
+        send_message(cfg, local, "second", "group", source_event)
+        with Store(sender.db_path) as store:
+            events = store.list_events(source="vigil")
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0].payload["text"], "first\n\nsecond")
+            self.assertIsNotNone(events[0].ready_at)
+        reply.payload["hops"] = 8
+        with self.assertRaisesRegex(ValueError, "forwarding limit"):
+            send_message(cfg, local, "again", "", reply)
+
+    def test_unavailable_message_port_does_not_lock_out_the_dashboard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            path = Path(tmp) / "config.toml"
+            path.write_text(
+                f'data_dir = "{tmp}"\n[vigil]\nenabled = true\nport = {taken.getsockname()[1]}\n'
+            )
+            app = DashboardApp(config_path=path, port=0, start_poller=False)
+            host, port = app.bind()
+            thread = threading.Thread(target=app.serve_forever, daemon=True)
+            thread.start()
+            try:
+                _, state = _http_json(f"http://{host}:{port}", "/api/state")
+                self.assertIn("Cannot listen", state["source_errors"]["vigil"])
+                self.assertIsNone(app.messages.server)
+                code, _ = _http_json(
+                    f"http://{host}:{port}",
+                    "/api/config",
+                    method="POST",
+                    body={"updates": {"vigil": {"enabled": False}}},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(app.state_payload()["source_errors"], {})
+            finally:
+                app.shutdown()
+                thread.join(5)
+
+    def test_dashboard_can_only_bind_locally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = DashboardApp(config_path=Path(tmp) / "config.toml", host="0.0.0.0", port=0)
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                app.bind()
+
     def test_dashboard_http_sse_workflows_transcript_and_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

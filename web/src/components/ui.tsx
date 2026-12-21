@@ -27,6 +27,7 @@ import type { Pairs, SourceSchema, SourceSettingOption } from '../types'
 export function Logo({ source, size = 19 }: { source: string; size?: number }) {
   const uid = useId()
   const style = { width: size, height: size, flexShrink: 0 }
+  if (source === 'vigil') return <img style={style} src="/static/mark.svg" alt="Vigil" />
   if (source === 'slack')
     return (
       <svg style={style} viewBox="0 0 24 24" aria-label="Slack">

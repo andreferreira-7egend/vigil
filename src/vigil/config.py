@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -126,6 +127,25 @@ class SlackConfig:
 
 
 @dataclass(slots=True)
+class VigilConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8788
+    require_token: bool = False
+    debounce_seconds: int = 0
+    max_wait_seconds: int = 300
+
+    def address(self) -> tuple[str, int]:
+        try:
+            ipaddress.ip_address(self.host)
+        except ValueError as exc:
+            raise ValueError("Enter a local IP for Vigil messages") from exc
+        if not 1 <= self.port <= 65535:
+            raise ValueError("Message port must be between 1 and 65535")
+        return self.host, self.port
+
+
+@dataclass(slots=True)
 class ServerConfig:
     """Local dashboard HTTP server, background poller, and source triggers."""
 
@@ -216,6 +236,7 @@ class AppConfig:
     github: GitHubConfig = field(default_factory=GitHubConfig)
     ado: AdoConfig = field(default_factory=AdoConfig)
     slack: SlackConfig = field(default_factory=SlackConfig)
+    vigil: VigilConfig = field(default_factory=VigilConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
     models: dict[str, DecisionModel] = field(default_factory=dict)
 
@@ -243,6 +264,8 @@ class AppConfig:
             return self.ado.enabled
         if name == "slack":
             return self.slack.enabled
+        if name == "vigil":
+            return self.vigil.enabled
         return False
 
     def source_debounce(self, name: str) -> tuple[int, int]:
@@ -253,6 +276,8 @@ class AppConfig:
             return self.ado.debounce_seconds, self.ado.max_wait_seconds
         if name == "slack":
             return self.slack.debounce_seconds, self.slack.max_wait_seconds
+        if name == "vigil":
+            return self.vigil.debounce_seconds, self.vigil.max_wait_seconds
         return 0, 0
 
 
@@ -274,6 +299,7 @@ def _empty_workspace_toml(data_dir: Path | None) -> str:
             "github": {"enabled": False},
             "ado": {"enabled": False, "org": "", "token_env_vars": ["ADO_PAT"]},
             "slack": {"enabled": False},
+            "vigil": {"enabled": False},
             "models": {},
         }
     )
@@ -310,6 +336,13 @@ def _build_app_config(data: dict[str, Any], resolved: Path) -> AppConfig:
     ado_raw = data.get("ado") or {}
     slack_raw = data.get("slack") or {}
     server_raw = data.get("server") or {}
+    vigil_raw = data.get("vigil", {})
+    if not isinstance(vigil_raw, dict):
+        raise ValueError("vigil must be a table")
+    for key in ("enabled", "require_token"):
+        if key in vigil_raw and not isinstance(vigil_raw[key], bool):
+            raise ValueError(f"vigil.{key} must be true or false")
+    vigil_def = VigilConfig()
 
     backend = str(slack_raw.get("backend", "mcp"))
     if backend not in ("mcp", "claude-mock"):
@@ -383,6 +416,14 @@ def _build_app_config(data: dict[str, Any], resolved: Path) -> AppConfig:
             claude_plugin_dir=plugin_dir,
             claude_mcp_config=mcp_cfg,
         ),
+        vigil=VigilConfig(
+            enabled=bool(vigil_raw.get("enabled", False)),
+            host=str(vigil_raw.get("host", vigil_def.host)).strip(),
+            port=int(vigil_raw.get("port", vigil_def.port)),
+            require_token=bool(vigil_raw.get("require_token", False)),
+            debounce_seconds=max(0, min(3600, int(vigil_raw.get("debounce_seconds", 0)))),
+            max_wait_seconds=max(0, min(86400, int(vigil_raw.get("max_wait_seconds", 300)))),
+        ),
         server=ServerConfig(
             host=str(server_raw.get("host", "127.0.0.1")).strip() or "127.0.0.1",
             port=int(server_raw.get("port", 8787)),
@@ -421,6 +462,7 @@ def app_config_summary(config: AppConfig) -> dict[str, Any]:
         "data_dir": str(config.data_dir),
         "sources": {
             "github": asdict(config.github),
+            "vigil": asdict(config.vigil),
             "ado": asdict(config.ado),
             "slack": {
                 **asdict(config.slack),
@@ -513,4 +555,6 @@ def secret_status(config: AppConfig) -> dict[str, str]:
         and not any(var in states for var in config.ado.token_env_vars)
     ):
         states[config.ado.token_env_vars[0]] = "missing"
+    if config.vigil.require_token:
+        states.setdefault("VIGIL_TOKEN", "missing")
     return states

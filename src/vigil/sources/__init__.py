@@ -22,6 +22,7 @@ from vigil.sources.base import (
 )
 from vigil.sources.github import GitHubPoller
 from vigil.sources.slack import SlackPoller
+from vigil.sources.vigil import VigilSource
 
 if TYPE_CHECKING:
     from vigil.store import StoredEvent
@@ -30,6 +31,7 @@ POLLERS: dict[str, SourcePoller] = {
     "github": GitHubPoller(),
     "ado": AdoPoller(),
     "slack": SlackPoller(),
+    "vigil": VigilSource(),
 }
 
 

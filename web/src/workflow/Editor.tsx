@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Save,
   Settings2,
+  Split,
   Trash2,
   Workflow as FlowIcon,
   X,
@@ -52,7 +53,7 @@ import { ConfigureTab } from './Inspector'
 import { PreviewTab } from './Preview'
 import { RoutesTab } from './Routes'
 import { Welcome } from './Welcome'
-import { STEP_TYPES, triggerSources } from './helpers'
+import { STEP_TYPES, outstandingSteps, triggerSources } from './helpers'
 
 type Tab = 'Configure' | 'Routes' | 'Preview'
 type Modal =
@@ -107,6 +108,7 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
     initialFocus ? initialFocus.index : flow.steps.length ? 0 : -1,
   )
   const [position, setPosition] = useState(0)
+  const [addingParallel, setAddingParallel] = useState(false)
   const [tab, setTab] = useState<Tab>(initialFocus ? initialFocus.tab : 'Configure')
   const [openRule, setOpenRule] = useState<number>()
   const [filter, setFilter] = useState('')
@@ -124,6 +126,7 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
 
   const closeModal = () => {
     setModal(null)
+    setAddingParallel(false)
     setProblem('')
     setFilter('')
     if (isNew && !flow.label) navigate('workflows')
@@ -221,6 +224,24 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
       if (s.runner === 'decision' && !state.settings.models[s.profile]) {
         focusStep(i)
         throw new Error(`Choose a decision model for ${s.name} before saving.`)
+      }
+      if (s.join) {
+        const ids = flow.steps
+          .slice(0, i)
+          .filter((other) => other.background)
+          .map((other) => other.id)
+        if (!ids.length || !s.join.length || s.join.some((id) => id !== '*' && !ids.includes(id))) {
+          focusStep(i)
+          throw new Error(`Choose earlier background steps for ${s.name}.`)
+        }
+      }
+      if (s.runner === 'shell' && !s.prompt.trim()) {
+        focusStep(i)
+        throw new Error(`Enter a command for ${s.name}.`)
+      }
+      if (s.runner === 'send' && (!s.send.host.trim() || !s.prompt.trim())) {
+        focusStep(i)
+        throw new Error(`Enter a destination and message for ${s.name}.`)
       }
       if (s.runner === 'agent' && !s.harness) {
         focusStep(i)
@@ -342,8 +363,13 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
   }
 
   const optionsStep = flow.steps[position]
+  const canParallel =
+    optionsStep &&
+    ['agent', 'decision', 'shell', 'send'].includes(optionsStep.runner) &&
+    !optionsStep.routes.length &&
+    !optionsStep.pause_after
   const modalTitles: Record<Modal, string> = {
-    add: 'Add step',
+    add: addingParallel ? 'Add parallel step' : 'Add step',
     more: 'Workflow actions',
     settings: 'Workflow settings',
     list: 'Workflows',
@@ -356,6 +382,7 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
   }
 
   const defaultModelKey = Object.keys(state.settings.models)[0] || ''
+  const defaultShell = state.shells.sh ? 'sh' : Object.keys(state.shells)[0] || 'sh'
 
   return (
     <>
@@ -405,6 +432,12 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
           route={(i, r) => focusStep(i, 'Routes', r)}
           add={(i) => {
             setPosition(i)
+            setAddingParallel(false)
+            setModal('add')
+          }}
+          addParallel={(i) => {
+            setPosition(i)
+            setAddingParallel(true)
             setModal('add')
           }}
           more={(i) => {
@@ -677,7 +710,7 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
               <Field label="Default working directory">
                 <Input
                   value={flow.cwd}
-                  placeholder="Optional path for agent steps"
+                  placeholder="Optional path for agent and shell steps"
                   onChange={(cwd) => editFlow({ cwd })}
                 />
               </Field>
@@ -699,7 +732,9 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
 
           {modal === 'test' && (
             <div className="stack">
-              <p>Dry-run the full workflow with sample answers without calling models or agents.</p>
+              <p>
+                Trace the workflow with sample data. No actions run and no messages leave Vigil.
+              </p>
               <button
                 type="button"
                 onClick={() => {
@@ -722,7 +757,7 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
                   <p>
                     {dirty
                       ? 'Save your edits before starting a live run.'
-                      : 'Starts a real run, executing models, agents, and status updates.'}
+                      : 'Starts a live run. Steps can send messages, execute commands and change files.'}
                   </p>
                   <Action disabled={dirty || !saved} run={runOnInboxItem}>
                     <Play />
@@ -737,31 +772,44 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
 
           {modal === 'add' && (
             <div className="stack slim">
-              {Object.entries(STEP_TYPES).map(([runner, meta]) => (
-                <button
-                  type="button"
-                  className="menu-row"
-                  key={runner}
-                  onClick={() =>
-                    insertStep(
-                      position,
-                      newStep(
+              {Object.entries(STEP_TYPES)
+                .filter(
+                  ([runner]) =>
+                    !addingParallel || ['agent', 'decision', 'shell', 'send'].includes(runner),
+                )
+                .map(([runner, meta]) => (
+                  <button
+                    type="button"
+                    className="menu-row"
+                    key={runner}
+                    onClick={() => {
+                      const added = newStep(
                         runner as Runner,
                         uniqueStepName(flow, meta.title),
                         flow.steps.map((s) => s.id),
                         defaultModelKey,
-                      ),
-                    )
-                  }
-                >
-                  <Tile icon={meta.icon} color={meta.color} />
-                  <span>
-                    {meta.title}
-                    <small>{meta.hint}</small>
-                  </span>
-                  <ChevronRight />
-                </button>
-              ))}
+                        flow.steps.slice(0, position).some((s) => !s.background),
+                        defaultShell,
+                      )
+                      if (addingParallel) {
+                        added.background = true
+                      } else if (
+                        runner === 'wait' &&
+                        outstandingSteps(flow.steps.slice(0, position)).length
+                      ) {
+                        added.join = ['*']
+                      }
+                      insertStep(position, added)
+                    }}
+                  >
+                    <Tile icon={meta.icon} color={meta.color} />
+                    <span>
+                      {meta.title}
+                      <small>{meta.hint}</small>
+                    </span>
+                    <ChevronRight />
+                  </button>
+                ))}
             </div>
           )}
 
@@ -783,12 +831,35 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
                 className="menu-row"
                 onClick={() => {
                   setPosition(position + 1)
+                  setAddingParallel(false)
                   setModal('add')
                 }}
               >
                 <Plus />
                 Insert after
               </button>
+              {canParallel && (
+                <button
+                  type="button"
+                  className="menu-row"
+                  onClick={() => {
+                    if (!optionsStep.background) {
+                      editFlow({
+                        steps: changeAt(flow.steps, position, {
+                          ...optionsStep,
+                          background: true,
+                        }),
+                      })
+                    }
+                    setPosition(position + 1)
+                    setAddingParallel(true)
+                    setModal('add')
+                  }}
+                >
+                  <Split />
+                  Add parallel step
+                </button>
+              )}
               <button
                 type="button"
                 className="menu-row"
@@ -823,7 +894,16 @@ function Workspace({ saved, isNew }: { saved?: Workflow; isNew: boolean }) {
                 type="button"
                 className="menu-row danger"
                 onClick={() => {
-                  editFlow({ steps: flow.steps.filter((_, i) => i !== position) })
+                  const removedId = optionsStep.id
+                  editFlow({
+                    steps: flow.steps
+                      .filter((_, i) => i !== position)
+                      .map((s) =>
+                        s.join && !s.join.includes('*')
+                          ? { ...s, join: s.join.filter((id) => id !== removedId) }
+                          : s,
+                      ),
+                  })
                   focusStep(Math.min(position, flow.steps.length - 2))
                   closeModal()
                 }}
@@ -883,8 +963,8 @@ function TriggerPanel({ flow, saved }: { flow: Workflow; saved: boolean }) {
         )
       })}
       <div className="hint">
-        Agents in automatic workflows can run commands and edit files without prompting. Add a Wait
-        step before agents for untrusted input.
+        Automatic workflows can send messages and run commands without asking. Add a Wait step
+        before acting on untrusted input.
       </div>
       <Action
         disabled={!saved}

@@ -426,6 +426,38 @@ class WorkflowsMixin:
             self._conn.execute("ROLLBACK")
             raise
 
+    def cancel_running_steps(self, run_id: int) -> None:
+        self._conn.execute(
+            "UPDATE workflow_steps SET status = 'cancelled', finished_at = ?, resume_at = NULL "
+            "WHERE run_id = ? AND status = 'running'",
+            (utc_now_iso(), run_id),
+        )
+
+    def finish_background_step(
+        self,
+        run_id: int,
+        step_index: int,
+        output: str,
+        values: dict[str, str],
+        error: str | None,
+    ) -> None:
+        self._conn.execute(
+            """
+            UPDATE workflow_steps
+            SET status = ?, output_text = ?, vars_json = ?, error = ?, finished_at = ?
+            WHERE run_id = ? AND step_index = ? AND status = 'running'
+            """,
+            (
+                "failed" if error else "done",
+                output,
+                json.dumps(values),
+                error,
+                utc_now_iso(),
+                run_id,
+                step_index,
+            ),
+        )
+
     def set_step_child(self, run_id: int, step_index: int, child_id: str) -> None:
         self._conn.execute(
             "UPDATE workflow_steps SET conclave_child_id = ? WHERE run_id = ? AND step_index = ?",
@@ -452,6 +484,7 @@ class WorkflowsMixin:
         output_text: str = "",
         final_output: str = "",
         error: str | None = None,
+        run_error: str | None = None,
         finished: bool = False,
         route_note: str | None = None,
     ) -> None:
@@ -489,7 +522,7 @@ class WorkflowsMixin:
                     run_status,
                     next_step,
                     final_output,
-                    error,
+                    run_error or error,
                     now,
                     now if finished else None,
                     run_id,
@@ -619,6 +652,7 @@ class WorkflowsMixin:
                 """
                 SELECT vars_json FROM workflow_steps
                 WHERE run_id = ? AND step_index < ? AND status IN ('done', 'waiting_review')
+                  AND NOT COALESCE(json_extract(settings_json, '$.background'), 0)
                 ORDER BY step_index ASC
                 """,
                 (run_id, step_index),
@@ -679,7 +713,9 @@ class WorkflowsMixin:
                 (json.dumps(step_vars, ensure_ascii=False), run_id, step_index),
             )
             rows = self._conn.execute(
-                "SELECT vars_json FROM workflow_steps WHERE run_id = ? ORDER BY step_index ASC",
+                "SELECT vars_json FROM workflow_steps WHERE run_id = ? "
+                "AND NOT COALESCE(json_extract(settings_json, '$.background'), 0) "
+                "ORDER BY step_index ASC",
                 (run_id,),
             ).fetchall()
             merged = self._initial_vars(run_id)
@@ -758,7 +794,12 @@ class WorkflowsMixin:
         now = utc_now_iso()
         rows = self._conn.execute(
             """
-            SELECT r.id AS run_id, r.current_step, s.runner, s.resume_at
+            SELECT r.id AS run_id, r.current_step, s.runner, s.resume_at,
+                EXISTS (
+                    SELECT 1 FROM workflow_steps other
+                    WHERE other.run_id = r.id AND other.step_index != r.current_step
+                      AND other.status = 'running'
+                ) AS interrupted
             FROM workflow_runs r
             LEFT JOIN workflow_steps s
               ON s.run_id = r.id AND s.step_index = r.current_step
@@ -771,7 +812,7 @@ class WorkflowsMixin:
             run_id = int(row["run_id"])
             step_idx = int(row["current_step"])
             runner = normalize_runner(row["runner"]) if row["runner"] else "agent"
-            if runner == "wait" and row["resume_at"]:
+            if runner == "wait" and row["resume_at"] and not row["interrupted"]:
                 resumable_waits.append((run_id, step_idx))
             else:
                 failed_ids.append(run_id)

@@ -64,6 +64,9 @@ export function Welcome() {
   const { state } = useApp()
   const [guideOpen, setGuideOpen] = useState(false)
   const connected = Object.values(state.settings.sources).some((src) => Boolean(src?.enabled))
+  const listening = state.source_schemas.some(
+    (s) => s.push && Boolean(state.settings.sources[s.name]?.enabled) && !state.source_errors[s.name],
+  )
   const hasModels = Object.keys(state.settings.models).length > 0
 
   const checklist = [
@@ -76,7 +79,7 @@ export function Welcome() {
     },
     {
       label: 'Add a decision model',
-      hint: 'Optional if your workflows only use conditions, waits, or agents.',
+      hint: 'Only required for workflows that include a Decision step.',
       path: 'models',
       icon: Box,
       done: hasModels,
@@ -90,10 +93,10 @@ export function Welcome() {
     },
     {
       label: 'Enable polling',
-      hint: 'Attach a trigger workflow to each source and start checking.',
+      hint: 'Start scheduled checks for polling sources. Push sources listen as soon as you enable them.',
       path: 'sources',
       icon: Clock3,
-      done: state.poller.auto_enabled,
+      done: state.poller.auto_enabled || listening,
     },
   ]
 
@@ -113,9 +116,9 @@ export function Welcome() {
           <HeroDiagram />
           <h1>Create your first workflow</h1>
           <p>
-            Turn incoming items into actions with conditions,
+            Route incoming items to agents, run commands,
             <br />
-            decision models, wait gates, and autonomous agents.
+            and send results to another Vigil.
           </p>
           <div className="row">
             <button type="button" className="primary" onClick={() => navigate('workflows/new')}>

@@ -76,6 +76,8 @@ export function newStep(
   name: string,
   existingIds: Iterable<string> = [],
   defaultModelKey = '',
+  hasPrevious = false,
+  defaultShell = 'sh',
 ): Step {
   return {
     id: makeStepId(existingIds),
@@ -87,7 +89,16 @@ export function newStep(
     effort: '',
     cwd: '',
     instructions: '',
-    prompt: '{{ event_context }}',
+    prompt:
+      runner === 'shell'
+        ? ''
+        : runner === 'send'
+          ? hasPrevious
+            ? '{{ prev_output }}'
+            : '{{ event_message }}'
+          : '{{ event_context }}',
+    shell: { shell: defaultShell, timeout_seconds: 60, stdin: '', allow_failure: false },
+    send: { host: '', port: 8788, token_name: '', sender: '', thread: '' },
     extra: [],
     pause_after: false,
     max_repair_turns: 3,
@@ -97,10 +108,14 @@ export function newStep(
     fields: [],
     seconds: 0,
     refresh_context: false,
+    background: false,
+    join: null,
+    join_allow_failure: false,
   }
 }
 
 function normalizeRunnerClient(raw: string): Runner {
+  if (raw === 'shell' || raw === 'send') return raw
   if (raw === 'conclave') return 'agent'
   if (raw === 'gemini_decision') return 'decision'
   if (raw === 'condition' || raw === 'decision' || raw === 'agent' || raw === 'wait') return raw
@@ -120,6 +135,7 @@ export function decodeWorkflow(raw: any): Workflow {
     const runner = normalizeRunnerClient(String(s.runner || 'agent'))
     const id = String(s.id || `step_${idx + 1}`)
     usedIds.add(id)
+    const { background, ...settings } = s.settings ?? {}
     const defaults = newStep(runner, String(s.name || `Step ${idx + 1}`))
     return {
       ...defaults,
@@ -135,6 +151,11 @@ export function decodeWorkflow(raw: any): Workflow {
       extra: Array.isArray(s.extra) ? s.extra.map(String) : [],
       profile: String(s.settings?.profile || ''),
       fields: Object.entries(s.settings?.fields || {}) as Step['fields'],
+      background: Boolean(background),
+      join: settings.join || null,
+      join_allow_failure: runner === 'wait' && Boolean(settings.allow_failure),
+      shell: runner === 'shell' ? { ...defaults.shell, ...settings } : defaults.shell,
+      send: runner === 'send' ? { ...defaults.send, ...settings } : defaults.send,
       seconds: Number(s.settings?.seconds || 0),
       refresh_context: Boolean(s.settings?.refresh_context),
       decisions: Object.entries(s.decisions || {}).map(([name, q]: [string, any]) => ({
@@ -190,6 +211,25 @@ export function pairsToObject<T>(rows: [string, T][]): Record<string, T> {
   return Object.fromEntries(rows.map(([k, v]) => [k.trim(), v]))
 }
 
+function stepSettings(step: Step) {
+  switch (step.runner) {
+    case 'shell':
+      return step.shell
+    case 'send':
+      return step.send
+    case 'decision':
+      return { profile: step.profile }
+    case 'condition':
+      return { fields: pairsToObject(step.fields) }
+    case 'wait':
+      return step.join
+        ? { join: step.join, allow_failure: step.join_allow_failure }
+        : { seconds: step.seconds, refresh_context: step.refresh_context }
+    case 'agent':
+      return {}
+  }
+}
+
 export function encodeWorkflow(flow: Workflow) {
   return {
     slug: flow.slug,
@@ -197,17 +237,23 @@ export function encodeWorkflow(flow: Workflow) {
     description: flow.description,
     cwd: flow.cwd,
     max_turns: flow.max_turns,
-    steps: flow.steps.map(({ profile, fields, seconds, refresh_context, decisions, ...s }) => ({
-      ...s,
-      settings:
-        s.runner === 'decision'
-          ? { profile }
-          : s.runner === 'condition'
-            ? { fields: pairsToObject(fields) }
-            : s.runner === 'wait'
-              ? { seconds, refresh_context }
-              : {},
-      decisions: decisions.map(({ levels, choices, ...q }) => ({
+    steps: flow.steps.map((s) => ({
+      id: s.id,
+      name: s.name,
+      runner: s.runner,
+      harness: s.harness,
+      model: s.model,
+      effort: s.effort,
+      cwd: s.cwd,
+      instructions: s.instructions,
+      prompt: s.prompt,
+      pause_after: s.pause_after,
+      extra: s.extra,
+      max_repair_turns: s.max_repair_turns,
+      outputs: s.outputs,
+      routes: s.routes,
+      settings: { ...stepSettings(s), ...(s.background ? { background: true } : {}) },
+      decisions: s.decisions.map(({ levels, choices, ...q }) => ({
         ...q,
         criteria:
           q.type === 'choice'

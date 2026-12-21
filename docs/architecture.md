@@ -3,14 +3,14 @@
 Vigil is a single-process local tool organized into four clean layers sharing one XDG workspace.
 
 ```
-Sources (github, ado, slack)
-   │  poll + hydrate + cursor checkpoint
+Sources (github, ado, slack, vigil)
+   │  poll + hydrate + cursor checkpoint, or dedicated TCP message listener
    ▼
 SQLite Store (WAL)
    │  events (6 statuses · conversation_key · ready_at debounce) · event_external_ids · workflows · runs · steps
    ▼
 Workflow Engine (runner.py)
-   │  condition · decision (throttled) · agent (Conclave + repair loop) · wait (durable resume_at + refresh_context)
+   │  condition · decision (throttled) · agent · shell · send · wait (join, review or timer)
    ▼
 HTTP + SSE Server (server/)  ◄──►  React Dashboard (web/src/ -> static/)
 ```
@@ -49,15 +49,19 @@ Every polled event carries a stable `conversation_key` (e.g., `slack:<channel>:<
 On server startup, `WorkflowEngine.recover_on_startup()`:
 
 1. Partitions interrupted `running` runs:
-   - Delay `wait` steps with a persisted `resume_at` timestamp are re-scheduled to wake on time (or immediately if elapsed).
+   - Delay `wait` steps with a persisted `resume_at` timestamp and no other running steps are re-scheduled to wake on time (or immediately if elapsed).
    - Other mid-turn runs are marked `failed` with a clear restart message.
 2. Resets orphaned `in_progress` events that have no active run back to `pending`.
 
 `BackgroundPoller` enforces `server.max_parallel_runs`. Whenever any run pauses, completes, fails, or cancels, `WorkflowEngine` invokes `on_slot_free`, immediately dispatching the next queued `pending` event whose source has a trigger workflow.
 
+Workflows can schedule independent background steps in the same run. Each step writes its own status, variables and output. A foreground Wait collects results in definition order. The run holds one workflow slot until outstanding actions settle.
+
 ## Security Model
 
 - **Loopback-only HTTP**: `server/handlers.py` binds to `127.0.0.1` / `::1` / `localhost`, checks the `Host` header on every request, and requires same-origin `Origin` headers on mutating requests.
+- **Message listener** — [Vigil messages](sources.md#vigil-messages-vigil) uses a separate opt-in TCP socket with no dashboard endpoints. Use a shared token and an encrypted network for remote workflows.
 - **No secret leakage**: `/api/state` exposes only secret status (`saved` or `missing`), never secret values. `activity.py` redacts bearer tokens, API keys, and passwords before streaming transcripts.
 - **Sandboxed templates**: all Jinja2 prompt and route expressions execute inside `jinja2.sandbox.SandboxedEnvironment`.
+- **Shell actions** — Commands run as the server user. Keep untrusted data on standard input and use the shell argument quoting filter for individual arguments.
 - **Autonomous agent caution**: Conclave agents run shell commands and edit files without interactive confirmation. Place a manual `wait` step before an `agent` step whenever processing untrusted input.

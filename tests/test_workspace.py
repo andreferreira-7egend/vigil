@@ -59,7 +59,9 @@ class WorkspaceTest(unittest.TestCase):
             self.addCleanup(app.shutdown)
             cfg = load_config(app.config_path)
             self.assertEqual(cfg.config_path, self.root / "cfg" / "vigil" / "config.toml")
-            self.assertFalse(any((cfg.slack.enabled, cfg.ado.enabled, cfg.github.enabled)))
+            self.assertFalse(
+                any((cfg.slack.enabled, cfg.ado.enabled, cfg.github.enabled, cfg.vigil.enabled))
+            )
             self.assertEqual(cfg.ado.org, "")
             self.assertFalse(cfg.server.triggers)
             self.assertFalse(cfg.server.auto_poll)
@@ -69,7 +71,9 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(payload["workflows"], [])
             self.assertEqual(payload["secrets"], {})
             self.assertFalse(any(payload["counts"].values()))
-            self.assertEqual(len(payload["source_schemas"]), 3)
+            self.assertEqual(
+                {s["name"] for s in payload["source_schemas"]}, {"github", "ado", "slack", "vigil"}
+            )
 
             # Never reads os.environ!
             with self.assertRaises(RuntimeError):

@@ -3,7 +3,7 @@ export type Pairs = [string, string][]
 export type Mapping = [string, string | Record<string, string>]
 
 export type EventStatus = 'pending' | 'in_progress' | 'review' | 'done' | 'ignored' | 'failed'
-export type Runner = 'condition' | 'decision' | 'agent' | 'wait'
+export type Runner = 'condition' | 'decision' | 'agent' | 'wait' | 'shell' | 'send'
 export type RouteAction = 'next' | 'goto' | 'pause' | 'workflow' | 'exit'
 
 export type SourceSettingOption = {
@@ -42,6 +42,7 @@ export type SourceSchema = {
   name: string
   label: string
   description: string
+  push: boolean
   auth_flow: SourceAuthFlow
   settings: SourceSettingDef[]
   fields: SourceFieldDef[]
@@ -86,6 +87,21 @@ export type Route = {
   keep_output?: boolean
 }
 
+export type ShellSettings = {
+  shell: string
+  stdin: string
+  timeout_seconds: number
+  allow_failure: boolean
+}
+
+export type SendSettings = {
+  host: string
+  port: number
+  token_name: string
+  sender: string
+  thread: string
+}
+
 export type Step = {
   id: string
   name: string
@@ -106,6 +122,11 @@ export type Step = {
   fields: Mapping[]
   seconds: number
   refresh_context: boolean
+  background: boolean
+  join: string[] | null
+  join_allow_failure: boolean
+  shell: ShellSettings
+  send: SendSettings
 }
 
 export type Workflow = {
@@ -169,8 +190,10 @@ export type AppState = {
     models: Record<string, ModelProfile>
   }
   source_schemas: SourceSchema[]
+  source_errors: Record<string, string>
   harnesses: string[]
   installed: Record<string, boolean>
+  shells: Record<string, string>
   counts: AppCounts
   poller: PollerStatus
   workflows: Workflow[]
@@ -241,6 +264,7 @@ export type ItemSummary = Pick<
 >
 
 export type LiveStep = {
+  settings: Partial<ShellSettings & SendSettings> & { background?: boolean; join?: string[] }
   step_id: string
   name: string
   runner: Runner
@@ -350,6 +374,8 @@ export type TraceItem = {
   step_id: string
   step_name: string
   runner: Runner
+  inputs: Record<string, string>
+  joined_output: string | null
   mapped: Record<string, string>
   rendered_prompt: string
   questions_payload: Record<string, unknown> | null
@@ -366,9 +392,12 @@ export type TraceItem = {
 export type PreviewResult = {
   mode: 'step' | 'workflow'
   valid: boolean
+  failure?: string
   issues: { step_index: number; field: string; message: string }[]
   rendered_prompt?: string
   questions_payload?: Record<string, unknown> | null
+  inputs?: Record<string, string>
+  joined_output?: string | null
   mapped?: Record<string, string>
   matched_route?: {
     when: string

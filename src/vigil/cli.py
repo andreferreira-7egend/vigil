@@ -38,7 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Start dashboard without periodic background polling",
     )
-    serve_p.add_argument("--cwd", type=Path, help="Default working directory for agent steps")
+    serve_p.add_argument(
+        "--cwd", type=Path, help="Default working directory for agent and shell steps"
+    )
     serve_p.add_argument("--open", action="store_true", help="Open dashboard URL in browser")
 
     auth_p = sub.add_parser("auth", help="Authenticate standalone source credentials")
@@ -56,7 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--json", action="store_true")
 
     poll_p = sub.add_parser("poll", help="Poll sources and store new events in SQLite")
-    poll_p.add_argument("--source", choices=("all", *source_choices), default="all")
+    polled = [name for name in source_choices if not getattr(POLLERS[name], "push", False)]
+    poll_p.add_argument("--source", choices=("all", *polled), default="all")
     poll_p.add_argument("--since", help="Override lookback (e.g. 30m, 24h, 7d, or ISO timestamp)")
     poll_p.add_argument("--slack-backend", choices=("mcp", "claude-mock"))
     poll_p.add_argument("--dry-run", action="store_true", help="Fetch without mutating SQLite")
@@ -122,6 +125,8 @@ def _cmd_poll(args: argparse.Namespace, config: AppConfig) -> int:
     _apply_slack_override(config, args.slack_backend)
     explicit_since = parse_since(args.since) if args.since else None
     names = _selected_sources(args.source, config)
+    if args.source == "all":
+        names = [name for name in names if not getattr(POLLERS[name], "push", False)]
 
     results: list[dict[str, Any]] = []
     had_error = False
@@ -153,7 +158,7 @@ def _cmd_poll(args: argparse.Namespace, config: AppConfig) -> int:
     if args.json:
         print(json.dumps(results, indent=2))
     elif not names:
-        print("No sources enabled. Enable sources in the dashboard (`vigil serve`).")
+        print("No polling sources enabled. Push sources listen during `vigil serve`.")
     return 1 if had_error else 0
 
 
@@ -220,7 +225,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         default_cwd=args.cwd,
     )
     host, port = app.bind()
-    url = f"http://{host}:{port}/"
+    address = f"[{host}]" if ":" in host else host
+    url = f"http://{address}:{port}/"
     print(f"Vigil dashboard listening on {url} (Ctrl+C to stop)")
     sys.stdout.flush()
     if args.open:

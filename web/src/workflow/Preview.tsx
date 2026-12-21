@@ -3,8 +3,64 @@ import { FlaskConical, Route as RouteIcon } from 'lucide-react'
 import { api, encodeWorkflow, fail, pretty } from '../api'
 import { Action, Badge, Field, Input, Select } from '../components/ui'
 import { useApp } from '../context/AppContext'
-import type { ItemSummary, PreviewResult, Workflow } from '../types'
-import { ROUTE_ACTIONS, workflowVariables } from './helpers'
+import type { ItemSummary, PreviewResult, SourceSchema, Step, Workflow } from '../types'
+import {
+  ROUTE_ACTIONS,
+  STEP_TYPES,
+  branchFields,
+  conditionFieldName,
+  triggerSources,
+  workflowVariables,
+} from './helpers'
+
+function samplePayload(schema: SourceSchema, message: string, overrides: Record<string, string>) {
+  const payload = structuredClone(schema.sample_event.payload || {})
+  const primary = schema.default_message_template.match(/event\.payload\.([\w.]+)/)?.[1]
+  for (const field of schema.fields) {
+    const path = field.template.match(/event\.payload\.([\w.]+)/)?.[1]
+    if (!path) continue
+    const value = overrides[field.key] || (path === primary ? message : '')
+    if (!value) continue
+    const keys = path.split('.')
+    let parent = payload
+    for (const key of keys.slice(0, -1)) {
+      const child = parent[key]
+      if (!child || typeof child !== 'object') parent[key] = {}
+      parent = parent[key] as Record<string, unknown>
+    }
+    parent[keys[keys.length - 1]] = value
+  }
+  return payload
+}
+
+function RenderedAction({
+  step,
+  text,
+  inputs,
+}: {
+  step: Step
+  text: string
+  inputs?: Record<string, string>
+}) {
+  if (step.runner !== 'send' && step.runner !== 'shell') return null
+  return (
+    <>
+      <small>
+        {step.runner === 'shell'
+          ? `${step.shell.shell} · ${step.shell.timeout_seconds}s timeout`
+          : `To ${step.send.host} · ${step.send.port}`}
+      </small>
+      <pre>{text || '(empty)'}</pre>
+      {inputs?.stdin && (
+        <>
+          <small>Standard input</small>
+          <pre>{inputs.stdin}</pre>
+        </>
+      )}
+      {inputs?.thread && <small>Thread · {inputs.thread}</small>}
+    </>
+  )
+}
 
 export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
   const { state } = useApp()
@@ -12,7 +68,7 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
   const [mode, setMode] = useState<'workflow' | 'step'>('workflow')
   const [items, setItems] = useState<ItemSummary[]>([])
   const [eventId, setEventId] = useState('')
-  const [source, setSource] = useState(schemas[0]?.name || 'github')
+  const [source, setSource] = useState(triggerSources(flow, state)[0] || schemas[0]?.name || '')
   const activeSchema = schemas.find((s) => s.name === source) ?? schemas[0]
 
   const [title, setTitle] = useState('')
@@ -21,18 +77,28 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
   const [payloadOverrides, setPayloadOverrides] = useState<Record<string, string>>({})
   const [values, setValues] = useState<Record<string, string>>({})
   const [prevOutput, setPrevOutput] = useState('')
-  const [stepOutput, setStepOutput] = useState('')
+  const [sampleOutputs, setSampleOutputs] = useState<Record<string, string>>({})
   const [steering, setSteering] = useState('')
   const [result, setResult] = useState<PreviewResult>()
   const resultRef = useRef<HTMLDivElement>(null)
 
   const step = flow.steps[index]
-  const isReviewGate = step.pause_after || (step.runner === 'wait' && !step.seconds)
-  const vars = workflowVariables(
+  const previous = flow.steps
+    .slice(0, index)
+    .reverse()
+    .find((s) => !s.background)
+  const isReviewGate = step.pause_after || (step.runner === 'wait' && !step.seconds && !step.join)
+  const toSimulate =
     mode === 'workflow'
       ? flow.steps
-      : flow.steps.slice(0, step.runner === 'condition' ? index : index + 1),
-  )
+      : flow.steps.slice(0, step.runner === 'condition' ? index : index + 1)
+  const vars = {
+    ...workflowVariables(toSimulate.filter((s) => !s.join)),
+    ...branchFields(toSimulate, true),
+  }
+  for (const key of Object.keys(vars)) {
+    if (key === 'stdout' || key.endsWith('.vars.stdout')) delete vars[key]
+  }
 
   useEffect(() => {
     api<{ items: ItemSummary[] }>('events?bucket=all&compact=1&limit=100')
@@ -49,18 +115,6 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
       Object.entries(vars).map(([k, opts]) => [k, values[k] ?? opts[0] ?? '']),
     )
     const baseSample = activeSchema?.sample_event
-    const mergedPayload: Record<string, unknown> = {
-      ...(baseSample?.payload || {}),
-    }
-    for (const [k, v] of Object.entries(payloadOverrides)) {
-      if (v) mergedPayload[k] = v
-    }
-    if (title) {
-      if (source === 'slack') mergedPayload.text = title
-      else if (source === 'github') mergedPayload.body = title
-      else if (source === 'ado') mergedPayload.comment_text = title
-    }
-
     const res = await api<PreviewResult>('workflows/preview', {
       ...encodeWorkflow(flow),
       mode,
@@ -69,14 +123,17 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
       sample_vars,
       steering,
       reviewed: isReviewGate && !!step.routes.length,
-      sample_outputs: { [index]: prevOutput, [index + 1]: stepOutput },
+      sample_outputs:
+        mode === 'step' && previous && prevOutput
+          ? { ...sampleOutputs, [previous.id]: prevOutput }
+          : sampleOutputs,
       sample_event: {
         source,
         title: title || baseSample?.title || 'Sample incoming item',
         author: author || baseSample?.author || 'alice',
         event_type: eventType || baseSample?.event_type || 'message',
         url: baseSample?.url || '',
-        payload: mergedPayload,
+        payload: samplePayload(activeSchema, title, payloadOverrides),
       },
     })
     setResult(res)
@@ -113,8 +170,8 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
 
       <p>
         {mode === 'workflow'
-          ? 'Walk the full workflow from step 1 with sample answers. No model calls, agents, or inbox changes.'
-          : 'Inspect this step’s rendered input, mapped fields, and matched route without calling models or agents.'}
+          ? 'Trace the workflow with sample data. Vigil skips commands, deliveries, model calls and inbox changes.'
+          : 'Inspect this step’s input and route without running any actions.'}
       </p>
 
       <Field label="Test input">
@@ -163,15 +220,17 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
                   onChange={setEventType}
                 />
               </Field>
-              {(activeSchema?.fields || []).slice(0, 4).map((f) => (
-                <Field key={f.key} label={f.label}>
-                  <Input
-                    value={payloadOverrides[f.key] || ''}
-                    placeholder={f.sample}
-                    onChange={(v) => setPayloadOverrides({ ...payloadOverrides, [f.key]: v })}
-                  />
-                </Field>
-              ))}
+              {activeSchema.fields
+                .filter((f) => f.template.includes('event.payload.'))
+                .map((f) => (
+                  <Field key={f.key} label={f.label}>
+                    <Input
+                      value={payloadOverrides[f.key] || ''}
+                      placeholder={f.sample}
+                      onChange={(v) => setPayloadOverrides({ ...payloadOverrides, [f.key]: v })}
+                    />
+                  </Field>
+                ))}
             </div>
           </details>
         </>
@@ -183,23 +242,39 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
         </Field>
       )}
 
-      {mode === 'step' && index > 0 && (
+      {mode === 'step' && previous && !previous.join && !step.join && (
         <Field label="Previous step output">
           <Input value={prevOutput} onChange={setPrevOutput} />
         </Field>
       )}
 
-      {mode === 'step' && (step.runner === 'agent' || step.runner === 'decision') && (
-        <Field label="Sample step output">
-          <Input value={stepOutput} onChange={setStepOutput} />
-        </Field>
+      {flow.steps.some((s) => ['agent', 'decision', 'shell'].includes(s.runner)) && (
+        <details>
+          <summary>Simulated step outputs</summary>
+          <div className="stack slim">
+            {flow.steps.map((s, i) =>
+              ['agent', 'decision', 'shell'].includes(s.runner) &&
+              (mode === 'workflow' || i <= index) ? (
+                <Field key={s.id} label={s.name}>
+                  <Input
+                    value={sampleOutputs[s.id] ?? ''}
+                    onChange={(v) => setSampleOutputs({ ...sampleOutputs, [s.id]: v })}
+                  />
+                </Field>
+              ) : null,
+            )}
+          </div>
+        </details>
       )}
 
       {Object.keys(vars).length > 0 && (
         <div className="stack slim">
           <h4>Simulated answers & variables</h4>
           {Object.entries(vars).map(([k, opts]) => (
-            <Field key={k} label={k}>
+            <Field
+              key={k}
+              label={k.startsWith('step[') ? conditionFieldName(k, schemas, flow.steps) : k}
+            >
               {opts.length ? (
                 <Select
                   options={
@@ -211,7 +286,11 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
                   onChange={(v) => setValues({ ...values, [k]: v })}
                 />
               ) : (
-                <Input value={values[k] || ''} onChange={(v) => setValues({ ...values, [k]: v })} />
+                <Input
+                  placeholder={k.endsWith('exit_code') ? '0' : ''}
+                  value={values[k] || ''}
+                  onChange={(v) => setValues({ ...values, [k]: v })}
+                />
               )}
             </Field>
           ))}
@@ -237,7 +316,7 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
 
       {result && result.valid && result.mode === 'workflow' && result.trace && (
         <div className="stack slim">
-          <div className="success">
+          <div className={result.final_status === 'failed' ? 'alert' : 'success'}>
             <b>
               Outcome · {pretty(result.final_status || 'completed')}
               {result.final_event_status ? ` · Inbox → ${pretty(result.final_event_status)}` : ''}
@@ -254,7 +333,7 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
                 <div className="trace-card-head">
                   <span className="number">{t.turn}</span>
                   <span className="cut">{t.step_name}</span>
-                  <Badge status={t.runner} label={pretty(t.runner)} />
+                  <Badge status={t.runner} label={STEP_TYPES[t.runner].title} />
                 </div>
                 <small>
                   {t.when ? `Matched ${t.when} → ` : ''}
@@ -268,11 +347,24 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
                 {Object.keys(t.mapped || {}).length > 0 && (
                   <pre>{JSON.stringify(t.mapped, null, 2)}</pre>
                 )}
-                {t.rendered_prompt && (
+                {t.joined_output != null ? (
                   <details>
-                    <summary>Rendered input</summary>
-                    <pre>{t.rendered_prompt}</pre>
+                    <summary>Collected output</summary>
+                    <pre>{t.joined_output || '(empty)'}</pre>
                   </details>
+                ) : t.runner === 'shell' || t.runner === 'send' ? (
+                  <RenderedAction
+                    step={flow.steps[t.step_index]}
+                    text={t.rendered_prompt}
+                    inputs={t.inputs}
+                  />
+                ) : (
+                  t.rendered_prompt && (
+                    <details>
+                      <summary>Rendered input</summary>
+                      <pre>{t.rendered_prompt}</pre>
+                    </details>
+                  )
                 )}
               </div>
             ))}
@@ -282,16 +374,19 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
 
       {result && result.valid && result.mode === 'step' && (
         <div className="stack slim">
-          <div className="success">
+          <div className={result.failure ? 'alert' : 'success'}>
             <b>
-              {result.matched_route
-                ? ROUTE_ACTIONS[result.matched_route.action]
-                : index === flow.steps.length - 1
-                  ? 'End workflow'
-                  : 'Next step'}{' '}
+              {result.failure ||
+                (step.background
+                  ? 'Continue immediately'
+                  : result.matched_route
+                    ? ROUTE_ACTIONS[result.matched_route.action]
+                    : index === flow.steps.length - 1
+                      ? 'End workflow'
+                      : 'Next step')}{' '}
               {result.matched_route?.target || pretty(result.matched_route?.event_status)}
             </b>
-            <small>{result.matched_route?.when || 'Default path'}</small>
+            {!result.failure && <small>{result.matched_route?.when || 'Default path'}</small>}
           </div>
           {result.matched_route?.rendered_feedback && (
             <pre>{result.matched_route.rendered_feedback}</pre>
@@ -302,11 +397,26 @@ export function PreviewTab({ flow, index }: { flow: Workflow; index: number }) {
           {result.mapped && Object.keys(result.mapped).length > 0 && (
             <pre>{JSON.stringify(result.mapped, null, 2)}</pre>
           )}
-          {step.runner !== 'condition' && step.runner !== 'wait' && result.rendered_prompt && (
+          {result.joined_output != null ? (
             <>
-              <b>Rendered input</b>
-              <pre>{result.rendered_prompt}</pre>
+              <b>Collected output</b>
+              <pre>{result.joined_output || '(empty)'}</pre>
             </>
+          ) : step.runner === 'shell' || step.runner === 'send' ? (
+            <RenderedAction
+              step={step}
+              text={result.rendered_prompt || ''}
+              inputs={result.inputs}
+            />
+          ) : (
+            step.runner !== 'condition' &&
+            step.runner !== 'wait' &&
+            result.rendered_prompt && (
+              <>
+                <b>Rendered input</b>
+                <pre>{result.rendered_prompt}</pre>
+              </>
+            )
           )}
           {result.questions_payload && (
             <details>

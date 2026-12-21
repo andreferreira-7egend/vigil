@@ -17,7 +17,7 @@ import {
   Workflow as FlowIcon,
   Zap,
 } from 'lucide-react'
-import { formatDuration } from '../api'
+import { formatDuration, sourceLabel } from '../api'
 import { harnessName } from '../components/HarnessPicker'
 import { IconButton, SourceIcons, Tile } from '../components/ui'
 import { useApp } from '../context/AppContext'
@@ -31,6 +31,34 @@ import {
   stepTargetLabel,
   triggerSources,
 } from './helpers'
+
+function stepSummary(step: Step, steps: Step[]) {
+  switch (step.runner) {
+    case 'decision':
+      return `Decision · ${step.decisions.length} ${step.decisions.length === 1 ? 'question' : 'questions'}`
+    case 'agent':
+      return step.harness ? `Agent · ${harnessName(step.harness)}` : 'Choose a harness'
+    case 'condition':
+      return `Condition · ${step.routes.length} ${step.routes.length === 1 ? 'route' : 'routes'}`
+    case 'wait':
+      if (step.join) {
+        return step.join.includes('*')
+          ? 'Wait for all background steps'
+          : step.join.length
+            ? 'Wait for ' + step.join.map((id) => stepTargetLabel(steps, id)).join(', ')
+            : 'Choose background steps'
+      }
+      return step.seconds > 0
+        ? `Wait · ${formatDuration(step.seconds)}${step.refresh_context ? ' · refresh' : ''}`
+        : 'Wait for review'
+    case 'shell':
+      return `${step.shell.shell} · ${step.prompt.split('\n')[0] || 'Enter a command'}`
+    case 'send':
+      return step.send.host
+        ? `To ${step.send.host} · ${step.send.port}`
+        : 'Choose a receiving Vigil'
+  }
+}
 
 function TargetCard({
   route,
@@ -103,6 +131,7 @@ export function Canvas({
   select,
   route,
   add,
+  addParallel,
   more,
   undo,
   redo,
@@ -112,6 +141,7 @@ export function Canvas({
   select: (i: number) => void
   route: (i: number, r?: number) => void
   add: (i: number) => void
+  addParallel?: (i: number) => void
   more: (i: number) => void
   undo?: () => void
   redo?: () => void
@@ -187,19 +217,13 @@ export function Canvas({
 
   function renderStepNode(step: Step, i: number) {
     const meta = STEP_TYPES[step.runner]
-    const uninstalled = step.runner === 'agent' && !!step.harness && !state.installed[step.harness]
-    const subtitle =
-      step.runner === 'decision'
-        ? `Decision · ${step.decisions.length} ${step.decisions.length === 1 ? 'question' : 'questions'}`
-        : step.runner === 'agent'
-          ? step.harness
-            ? `Agent · ${harnessName(step.harness)}`
-            : 'Choose a harness'
-          : step.runner === 'condition'
-            ? `Condition · ${step.routes.length} ${step.routes.length === 1 ? 'route' : 'routes'}`
-            : step.seconds > 0
-              ? `Wait · ${formatDuration(step.seconds)}${step.refresh_context ? ' · refresh' : ''}`
-              : 'Wait for review'
+    const missingTool =
+      step.runner === 'agent' && step.harness && !state.installed[step.harness]
+        ? harnessName(step.harness)
+        : step.runner === 'shell' && !state.shells[step.shell.shell]
+          ? step.shell.shell
+          : ''
+    const subtitle = stepSummary(step, flow.steps)
 
     return (
       <div className={'node selectable ' + (index === i ? 'selected' : '')}>
@@ -212,13 +236,10 @@ export function Canvas({
           <Tile icon={meta.icon} color={meta.color} />
           <span className="cut">
             {step.name || meta.title}
-            <small>{subtitle}</small>
+            <small title={subtitle}>{subtitle}</small>
           </span>
-          {uninstalled && (
-            <span
-              title={`${harnessName(step.harness)} is not installed`}
-              style={{ color: 'var(--amber-fg)' }}
-            >
+          {missingTool && (
+            <span title={`${missingTool} is not installed`} style={{ color: 'var(--amber-fg)' }}>
               <AlertTriangle size={15} />
             </span>
           )}
@@ -231,6 +252,52 @@ export function Canvas({
   function renderChain(i: number, depth = 0): React.ReactNode {
     const step = flow.steps[i]
     if (!step) return null
+    if (step.background) {
+      let end = i + 1
+      while (flow.steps[end]?.background) end++
+      const group = flow.steps.slice(i, end)
+      const joined = flow.steps[end]?.join
+      const waited = joined
+        ? joined.includes('*')
+          ? group
+          : group.filter((s) => joined.includes(s.id))
+        : []
+      const groupCaption = !flow.steps[end]
+        ? group.length > 1
+          ? 'Wait for all'
+          : 'Wait for completion'
+        : waited.length === group.length
+          ? 'Wait for all'
+          : waited.length > 0
+            ? `Wait for ${waited.length} of ${group.length}`
+            : 'Continue immediately'
+      return (
+        <>
+          <div className="parallel-group">
+            <div className="parallel-head">
+              <span className="parallel-heading">
+                <Split size={14} />
+                {group.length > 1 ? 'Run in parallel' : 'Run in background'}
+              </span>
+              {addParallel && (
+                <button type="button" className="link" onClick={() => addParallel(end)}>
+                  <Plus size={13} />
+                  Add parallel
+                </button>
+              )}
+            </div>
+            <div className="parallel-actions">
+              {group.map((s, j) => (
+                <div key={s.id}>{renderStepNode(s, i + j)}</div>
+              ))}
+            </div>
+            <small>{groupCaption}</small>
+          </div>
+          {plusButton(end)}
+          {renderChain(end, depth)}
+        </>
+      )
+    }
     const rules = step.routes
     const nextLanes = rules.filter((r) => r.action === 'next').length
     const hasNonNext = rules.some((r) => r.action !== 'next')
@@ -239,8 +306,8 @@ export function Canvas({
       rules.length >= 2 &&
       rules.length <= 4 &&
       hasNonNext &&
-      nextLanes <= 1 &&
-      (nextLanes === 0 || i < flow.steps.length - 1)
+      ((nextLanes === 1 && i < flow.steps.length - 1) ||
+        (nextLanes === 0 && i === flow.steps.length - 1))
 
     return (
       <>
@@ -367,9 +434,11 @@ export function Canvas({
                 <span className="cut">
                   New inbox item
                   <small>
-                    {triggers.length
-                      ? `Trigger · ${triggers.length} ${triggers.length === 1 ? 'source' : 'sources'}`
-                      : 'Manual trigger'}
+                    {triggers.length === 1
+                      ? sourceLabel(state.source_schemas, triggers[0])
+                      : triggers.length
+                        ? `Trigger · ${triggers.length} sources`
+                        : 'Manual trigger'}
                   </small>
                 </span>
                 {triggers.length ? (

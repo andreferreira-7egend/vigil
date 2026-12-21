@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,9 @@ from vigil.activity import child_transcript
 from vigil.catalog import require_harness
 from vigil.config import AppConfig, load_config
 from vigil.decisions import call_decision_model
+from vigil.messages import send_message
+from vigil.parallel import BackgroundSteps, StepFailure, outstanding_steps
+from vigil.shell import run_shell
 from vigil.sources import POLLERS, format_event_context
 from vigil.store import Store, StoredEvent, WorkflowRun, WorkflowStep
 from vigil.timeutil import format_iso_utc, parse_iso, utc_now, utc_now_iso
@@ -127,11 +131,18 @@ def build_run_context(
 
     steps_data: list[dict[str, Any]] = []
     prior_outputs: list[str] = []
-    prev_output = ""
+    prev_output = event_context
     prior_var_names: set[str] = set()
 
+    outstanding = outstanding_steps(
+        run.steps,
+        up_to_step,
+        current_step_override["step_index"] if current_step_override else None,
+    )
     for s in run.steps:
-        if (
+        if s.step_id in outstanding:
+            s_out, s_vars, s_status = "", {}, "running"
+        elif (
             current_step_override is not None
             and s.step_index == current_step_override["step_index"]
         ):
@@ -153,14 +164,15 @@ def build_run_context(
         }
         steps_data.append(entry)
 
-        if s.step_index < up_to_step and s_status in ("done", "waiting_review"):
+        if (
+            not s.background
+            and s.step_index < up_to_step
+            and s_status in ("done", "waiting_review")
+        ):
             if s_out.strip():
                 prior_outputs.append(f"## Step {s.step_index + 1}: {s.name}\n{s_out}")
-                prev_output = s_out
+            prev_output = s_out
             prior_var_names.update(s_vars.keys())
-
-    if not prev_output:
-        prev_output = event_context
 
     step_outputs = "\n\n".join(prior_outputs) if prior_outputs else event_context
     merged_vars = dict(run_vars_override if run_vars_override is not None else run.vars)
@@ -198,10 +210,14 @@ def build_run_context(
             "prior_runs": prior_runs,
         },
     )
+    poller = POLLERS.get(event.source)
+    ctx["event_message"] = (
+        render_jinja_template(poller.default_message_template(), ctx) if poller else event.title
+    )
     return ctx, prior_var_names
 
 
-def render_step_prompt(
+def render_step_input(
     *,
     event: StoredEvent,
     run: WorkflowRun,
@@ -209,8 +225,7 @@ def render_step_prompt(
     steering: str = "",
     result_file: Path | None = None,
     store: Store | None = None,
-) -> str:
-    """Render step instructions, Jinja2 prompt template, steering, and `<handoff_contract>`."""
+) -> tuple[str, dict[str, str]]:
     result_str = str(result_file) if result_file is not None else ""
     ctx, prior_var_names = build_run_context(
         event=event,
@@ -221,8 +236,16 @@ def render_step_prompt(
         store=store,
     )
 
-    if step.runner in ("condition", "wait"):
-        return str(ctx["prev_output"])
+    if step.runner == "condition":
+        return str(ctx["prev_output"]), map_fields(step.settings, ctx)
+    if step.runner == "wait":
+        return str(ctx["prev_output"]), {}
+    if step.runner in ("shell", "send"):
+        field = "stdin" if step.runner == "shell" else "thread"
+        ctx["_shell"] = step.settings.get("shell")
+        text = render_jinja_template(step.prompt_template, ctx)
+        extra = render_jinja_template(step.settings.get(field, ""), ctx)
+        return text, {field: extra}
     template = step.prompt_template.strip()
     if not template:
         template = "{{ event_context }}" if step.step_index == 0 else "{{ prev_output }}"
@@ -230,10 +253,19 @@ def render_step_prompt(
     referenced = template_undeclared_vars(template)
     rendered = render_jinja_template(template, ctx).strip()
 
-    if step.step_index == 0 and not ({"event_context", "event"} & referenced):
+    has_previous = any(
+        not s.background and s.status == "done" for s in run.steps[: step.step_index]
+    )
+    if not has_previous and not (
+        {"event_context", "event_message", "event", "prev_output"} & referenced
+    ):
         rendered = f"{rendered}\n\n{ctx['event_context']}"
-    elif step.step_index > 0 and not (
-        ({"prev_output", "step_outputs", "steps", "step", "vars"} | prior_var_names) & referenced
+    elif has_previous and not (
+        (
+            {"event_message", "prev_output", "step_outputs", "steps", "step", "vars"}
+            | prior_var_names
+        )
+        & referenced
     ):
         rendered = f"{rendered}\n\nPrevious step output:\n{ctx['prev_output']}"
 
@@ -248,7 +280,7 @@ def render_step_prompt(
         if contract:
             rendered = f"{rendered}\n\n{contract}"
 
-    return rendered
+    return rendered, {}
 
 
 def build_resume_turn_message(
@@ -635,6 +667,7 @@ class WorkflowEngine:
                     if key in step_overrides and step_overrides[key] != getattr(target, key):
                         clear_child = True
                         break
+            store.cancel_running_steps(run_id)
             updated = store.rewind_run_to_step(
                 run_id,
                 step_index,
@@ -712,12 +745,12 @@ class WorkflowEngine:
         active.cancel_event.set()
         with Store(self._db_path) as store:
             run = store.get_run(run_id)
-            if run is not None and 0 <= run.current_step < len(run.steps):
-                child_id = run.steps[run.current_step].conclave_child_id
-                if child_id:
-                    existing = conclave_state.child(child_id)
-                    if existing is not None:
-                        conclave_state.cancel(existing)
+            if run is not None:
+                for step in run.steps:
+                    if step.status == "running" and step.conclave_child_id:
+                        existing = conclave_state.child(step.conclave_child_id)
+                        if existing is not None:
+                            conclave_state.cancel(existing)
         active.thread.join(timeout=5.0)
 
     def _launch_worker(
@@ -834,11 +867,11 @@ class WorkflowEngine:
         run_id: int,
         step_index: int,
         initial_message: str,
+        inputs: dict[str, str],
         handoff_path: Path | None,
         cancel_event: threading.Event,
         resuming_wait: bool = False,
     ) -> tuple[str, dict[str, str], str | None]:
-        """Run one step (condition, decision, wait, or agent with handoff repair loop)."""
 
         def _on_progress(text: str) -> None:
             self._bus.publish(
@@ -873,16 +906,35 @@ class WorkflowEngine:
                 return summary, vars_out, None
 
             if latest_step.runner == "condition":
+                return initial_message, inputs, None
+
+            settings = latest_step.settings
+            if latest_step.runner == "send":
                 event = store.get_event(latest_run.event_id)
                 assert event is not None
-                ctx, _ = build_run_context(
-                    event=event,
-                    run=latest_run,
-                    up_to_step=step_index,
-                    steering=latest_step.steering_note,
-                    store=store,
+                if cancel_event.is_set():
+                    raise InterruptedError("Message cancelled")
+                _on_progress(f"Sending to {settings['host']}:{settings['port']}")
+                message_id = send_message(
+                    load_config(self._config_path),
+                    settings,
+                    initial_message,
+                    inputs["thread"],
+                    event,
                 )
-                return initial_message, map_fields(latest_step.settings, ctx), None
+                return initial_message, {"message_id": message_id}, None
+
+            if latest_step.runner == "shell":
+                cwd = Path(latest_step.cwd).expanduser() if latest_step.cwd else self._default_cwd
+                _on_progress(f"Running {settings['shell']}")
+                result = run_shell(
+                    settings, initial_message, inputs["stdin"], cwd or Path.cwd(), cancel_event
+                )
+                if result["exit_code"] != "0" and not settings["allow_failure"]:
+                    raise StepFailure(
+                        f"Shell command exited with code {result['exit_code']}", result
+                    )
+                return result["stdout"], result, None
 
             if latest_step.runner == "wait":
                 seconds = int(latest_step.settings.get("seconds", 0))
@@ -976,6 +1028,7 @@ class WorkflowEngine:
         resuming_wait: bool = False,
     ) -> None:
         idx = start_step
+        background = BackgroundSteps(self._db_path, run_id, cancel_event, self._publish_run)
         event_id_for_err: int | None = None
         try:
             steering = initial_steering
@@ -983,6 +1036,7 @@ class WorkflowEngine:
 
             while not cancel_event.is_set():
                 handoff_path: Path | None = None
+                inputs: dict[str, str] = {}
                 with Store(self._db_path) as store:
                     run = store.get_run(run_id)
                     if run is None or idx >= len(run.steps):
@@ -1003,14 +1057,14 @@ class WorkflowEngine:
                             handoff_path.parent.mkdir(parents=True, exist_ok=True)
                             handoff_path.unlink(missing_ok=True)
 
-                        if use_resume and step.conclave_child_id:
+                        if step.runner == "agent" and use_resume and step.conclave_child_id:
                             message = build_resume_turn_message(
                                 step=step,
                                 feedback=steering,
                                 result_file=handoff_path,
                             )
                         else:
-                            message = render_step_prompt(
+                            message, inputs = render_step_input(
                                 event=event,
                                 run=run,
                                 step=step,
@@ -1035,19 +1089,39 @@ class WorkflowEngine:
                         self._publish_run(run_id)
                     steering = ""
                     use_resume = False
-                    output_text, step_vars, handoff_err = self._run_step_with_repairs(
+                    execute = partial(
+                        self._run_step_with_repairs,
                         run_id=run_id,
                         step_index=idx,
                         initial_message=message,
+                        inputs=inputs,
                         handoff_path=handoff_path,
                         cancel_event=cancel_event,
                         resuming_wait=resuming_wait,
                     )
                     resuming_wait = False
+                    if step.background:
+                        background.start(step, execute)
+                        if (
+                            idx + 1 < len(run.steps)
+                            and run.total_turns + 1 < run.max_turns
+                            and not step.pause_after
+                        ):
+                            idx += 1
+                            continue
+                        output_text, step_vars, handoff_err = background.finish(step)
+                    elif step.join:
+                        output_text, step_vars, handoff_err = background.wait(step)
+                    else:
+                        output_text, step_vars, handoff_err = execute()
                 if cancel_event.is_set():
                     return
 
                 if handoff_err is not None:
+                    if background.tasks:
+                        failure = background.drain(step)
+                        if failure:
+                            raise RuntimeError(failure)
                     self._mark_finishing(run_id, cancel_event)
                     with Store(self._db_path) as store:
                         refreshed = store.get_run(run_id)
@@ -1088,7 +1162,9 @@ class WorkflowEngine:
                         return
                     step = refreshed.steps[idx]
 
-                    merged_vars = {**refreshed.vars, **step_vars}
+                    merged_vars = (
+                        refreshed.vars if step.background else {**refreshed.vars, **step_vars}
+                    )
                     route_ctx, _ = build_run_context(
                         event=event,
                         run=refreshed,
@@ -1108,9 +1184,7 @@ class WorkflowEngine:
                     if reviewed:
                         if matched and matched["action"] == "pause":
                             matched = None
-                    elif (
-                        step.runner == "wait" and not step.settings.get("seconds")
-                    ) or step.pause_after:
+                    elif step.needs_review:
                         matched = {"action": "pause", "when": "review"}
 
                     route_note = ""
@@ -1132,6 +1206,25 @@ class WorkflowEngine:
                             "vars": step_vars,
                         }
 
+                    boundary = (
+                        action in ("exit", "pause", "workflow")
+                        or (
+                            action == "goto"
+                            and matched
+                            and resolve_route_target(matched["target"], refreshed.steps) <= idx
+                        )
+                        or idx == len(refreshed.steps) - 1
+                        or refreshed.total_turns >= refreshed.max_turns
+                    )
+                    failure = ""
+                    if boundary and (
+                        background.tasks
+                        or any(s.background and s.status == "failed" for s in refreshed.steps)
+                    ):
+                        failure = background.drain(step)
+                    if cancel_event.is_set():
+                        return
+
                     store.record_step_vars_and_route(
                         run_id,
                         idx,
@@ -1140,6 +1233,23 @@ class WorkflowEngine:
                         route_note=route_note,
                         route_entry=route_entry,
                     )
+
+                    if failure:
+                        self._mark_finishing(run_id, cancel_event)
+                        store.finish_step(
+                            run_id,
+                            idx,
+                            step_status="done",
+                            run_status="failed",
+                            next_step=idx,
+                            output_text=output_text,
+                            run_error=failure,
+                            finished=True,
+                        )
+                        store.set_event_status(refreshed.event_id, "failed", error=failure)
+                        self._bus.publish("events_updated", {"event_id": refreshed.event_id})
+                        self._publish_run(run_id)
+                        return
 
                     rendered_fb = ""
                     if matched and action in ("goto", "workflow"):
@@ -1392,13 +1502,25 @@ class WorkflowEngine:
         except Exception as exc:
             if not cancel_event.is_set():
                 self._mark_finishing(run_id, cancel_event)
+                cancel_event.set()
+                background.close()
                 with Store(self._db_path) as store:
+                    store.cancel_running_steps(run_id)
+                    if isinstance(exc, StepFailure):
+                        failed = store.get_run(run_id)
+                        assert failed is not None
+                        store.record_step_vars_and_route(
+                            run_id, idx, step_vars=exc.values, run_vars=failed.vars
+                        )
                     store.finish_step(
                         run_id,
                         idx,
                         step_status="failed",
                         run_status="failed",
                         next_step=idx,
+                        output_text=exc.values.get("stdout", "")
+                        if isinstance(exc, StepFailure)
+                        else "",
                         error=str(exc),
                         finished=True,
                     )
@@ -1407,6 +1529,7 @@ class WorkflowEngine:
                 self._bus.publish("events_updated", {"event_id": event_id_for_err})
                 self._publish_run(run_id)
         finally:
+            background.close()
             released = False
             with self._lock:
                 current = self._active.get(run_id)
@@ -1541,8 +1664,7 @@ class BackgroundPoller:
         """Fill available parallel run slots with pending events matching source triggers."""
         if self._engine is None or self._stop.is_set():
             return 0, 0
-        if not self._dispatch_lock.acquire(blocking=False):
-            return 0, 0
+        self._dispatch_lock.acquire()
         dispatched = 0
         errors = 0
         try:
@@ -1585,7 +1707,7 @@ class BackgroundPoller:
             poll_summary: dict[str, Any] = {}
             with Store(cfg.db_path) as store:
                 for name, poller in POLLERS.items():
-                    if not cfg.source_enabled(name):
+                    if not cfg.source_enabled(name) or getattr(poller, "push", False):
                         continue
                     res = poller.poll(store, cfg)
                     poll_summary[name] = {

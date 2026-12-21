@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import {
   ArrowUpRight,
   Box,
@@ -20,6 +20,7 @@ import {
   Input,
   KeyValues,
   Logo,
+  MultiSelect,
   NumberBox,
   Order,
   Select,
@@ -31,7 +32,23 @@ import { useApp } from '../context/AppContext'
 import { ModelEditorModal } from '../pages/ModelsPage'
 import type { Output, Question, Step, Workflow } from '../types'
 import { Mappings } from './Mappings'
-import { eventFieldLabels, workflowVariables } from './helpers'
+import { SecretEditorModal, SecretLinkCard } from '../pages/EnvironmentPage'
+import { TemplateInput } from './TemplateInput'
+import { availableSteps, stepTargetLabel } from './helpers'
+
+function parseHostPort(raw: string): { host: string; port: number } | null {
+  const value = raw.trim()
+  const bracketed = /^\[([^\]]+)\]:(\d+)$/.exec(value)
+  const plain =
+    !value.includes('[') && value.indexOf(':') === value.lastIndexOf(':')
+      ? /^([^:]+):(\d+)$/.exec(value)
+      : null
+  const match = bracketed ?? plain
+  if (!match) return null
+  const port = Number(match[2])
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host: match[1].trim(), port }
+}
 
 const QUESTION_TYPES = {
   noul: 'Yes / No',
@@ -319,114 +336,6 @@ function OutputsEditor({
   )
 }
 
-function PromptInput({
-  step,
-  change,
-  previous,
-}: {
-  step: Step
-  change: (patch: Partial<Step>) => void
-  previous: Step[]
-}) {
-  const { state } = useApp()
-  const trimmed = step.prompt.trim()
-  const detectedMode =
-    trimmed === '{{ event_context }}'
-      ? 'event'
-      : trimmed === '{{ prev_output }}'
-        ? 'prev'
-        : 'custom'
-  const [forceCustom, setForceCustom] = useState(false)
-  const mode = forceCustom ? 'custom' : detectedMode
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
-
-  const vars = [
-    'event_context',
-    'previous_messages',
-    'event.messages',
-    'conversation.prior_runs',
-    ...Object.keys(eventFieldLabels(state.source_schemas)),
-    'prev_output',
-    'step_outputs',
-    'steering',
-    ...Object.keys(workflowVariables(previous)).map((k) => 'vars.' + k),
-  ]
-
-  function insertVar(key: string) {
-    const el = textareaRef.current
-    const token = `{{ ${key} }}`
-    if (!el) {
-      change({ prompt: step.prompt + token })
-      return
-    }
-    const start = el.selectionStart
-    change({ prompt: el.value.slice(0, start) + token + el.value.slice(el.selectionEnd) })
-    setPickerOpen(false)
-    requestAnimationFrame(() => {
-      el.focus()
-      el.setSelectionRange(start + token.length, start + token.length)
-    })
-  }
-
-  return (
-    <div className="prompt-wrap">
-      <div className="row between">
-        <h4>{step.runner === 'decision' ? 'Input sent to model' : 'Prompt'}</h4>
-        {mode === 'custom' && (
-          <button type="button" className="link" onClick={() => setPickerOpen(!pickerOpen)}>
-            <Braces />
-            Insert variable
-          </button>
-        )}
-      </div>
-
-      <Select
-        label="Input source"
-        value={mode}
-        options={{
-          event: 'Full incoming item (recommended)',
-          ...(previous.length ? { prev: 'Previous step output' } : {}),
-          custom: 'Custom template',
-        }}
-        onChange={(next) => {
-          if (next === 'event') {
-            setForceCustom(false)
-            change({ prompt: '{{ event_context }}' })
-          } else if (next === 'prev') {
-            setForceCustom(false)
-            change({ prompt: '{{ prev_output }}' })
-          } else {
-            setForceCustom(true)
-          }
-        }}
-      />
-
-      {mode === 'custom' && (
-        <>
-          <textarea
-            className="prompt"
-            aria-label="Input template"
-            ref={textareaRef}
-            rows={step.runner === 'decision' ? 3 : 5}
-            value={step.prompt}
-            onChange={(e) => change({ prompt: e.target.value })}
-          />
-          {pickerOpen && (
-            <div className="variable-list">
-              {vars.map((v) => (
-                <button type="button" key={v} onClick={() => insertVar(v)}>
-                  {v}
-                </button>
-              ))}
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  )
-}
-
 export function ConfigureTab({
   flow,
   index,
@@ -444,7 +353,17 @@ export function ConfigureTab({
   const spec = models[step.profile]
   const isDecision = step.runner === 'decision'
   const isAgent = step.runner === 'agent'
+  const isShell = step.runner === 'shell'
+  const isSend = step.runner === 'send'
+  const before = flow.steps.slice(0, index)
+  const previous = availableSteps(before)
+  const background = before.filter((s) => s.background)
+  const shell = step.shell
+  const send = step.send
+  const setShell = (patch: Partial<Step['shell']>) => change({ shell: { ...shell, ...patch } })
+  const setSend = (patch: Partial<Step['send']>) => change({ send: { ...send, ...patch } })
   const [addingModel, setAddingModel] = useState(false)
+  const [addingSecret, setAddingSecret] = useState(false)
 
   return (
     <div className="stack configure">
@@ -523,8 +442,112 @@ export function ConfigureTab({
         </>
       )}
 
-      {(isDecision || isAgent) && (
-        <PromptInput step={step} previous={flow.steps.slice(0, index)} change={change} />
+      {isSend && (
+        <Field
+          label="Receiving Vigil"
+          hint="Address reachable over a trusted network or tunnel. Defaults to port 8788 (or enter host:port)."
+        >
+          <Input
+            value={send.host}
+            placeholder="IP address or hostname"
+            onChange={(host) => setSend({ host })}
+            onBlur={() => {
+              const parsed = parseHostPort(send.host)
+              if (parsed) setSend(parsed)
+            }}
+          />
+        </Field>
+      )}
+
+      {isShell && (
+        <>
+          <Field label="Shell" hint={state.shells[shell.shell]}>
+            <Select
+              value={shell.shell}
+              options={{
+                ...Object.fromEntries(Object.keys(state.shells).map((name) => [name, name])),
+                ...(!state.shells[shell.shell]
+                  ? { [shell.shell]: shell.shell + ' · Not installed' }
+                  : {}),
+              }}
+              onChange={(name) => setShell({ shell: name })}
+            />
+          </Field>
+          {!state.shells[shell.shell] && (
+            <small className="alert">
+              Choose an installed shell or install {shell.shell} before running.
+            </small>
+          )}
+          <TemplateInput
+            label="Command"
+            kind="command"
+            value={step.prompt}
+            previous={previous}
+            onChange={(prompt) => change({ prompt })}
+          />
+          <small>
+            Inserted variables use <code>shellquote</code>. Place them outside quotes, or pass
+            untrusted text through standard input.
+          </small>
+          <TemplateInput
+            label="Standard input"
+            kind="stdin"
+            value={shell.stdin}
+            previous={previous}
+            onChange={(stdin) => setShell({ stdin })}
+          />
+          <div className="hint">
+            Runs on this machine with your permissions.{' '}
+            {step.background
+              ? 'Collect the output and exit code with a Wait step.'
+              : 'The next step gets standard output. Enable Continue on nonzero exit to route on failures.'}
+          </div>
+        </>
+      )}
+
+      {(isDecision || isAgent || isSend) && (
+        <TemplateInput
+          label={isSend ? 'Message' : isDecision ? 'Input sent to model' : 'Prompt'}
+          kind={isSend ? 'message' : 'prompt'}
+          value={step.prompt}
+          previous={previous}
+          onChange={(prompt) => change({ prompt })}
+        />
+      )}
+
+      {isSend && (
+        <>
+          <Field label="Shared token" hint="Pick the secret that matches the receiver’s token.">
+            <Select
+              value={send.token_name}
+              options={{
+                '': 'No token',
+                ...Object.fromEntries(
+                  ['VIGIL_TOKEN', ...Object.keys(state.secrets), send.token_name]
+                    .filter(Boolean)
+                    .map((name) => [name, name]),
+                ),
+                '@new': '+ New token secret',
+              }}
+              onChange={(token_name) => {
+                if (token_name === '@new') setAddingSecret(true)
+                else setSend({ token_name })
+              }}
+            />
+          </Field>
+          {send.token_name && <SecretLinkCard name={send.token_name} />}
+          {addingSecret && (
+            <SecretEditorModal
+              initial=""
+              close={() => setAddingSecret(false)}
+              onSave={(token_name) => setSend({ token_name })}
+            />
+          )}
+          <div className="hint">
+            Enable Vigil messages in Sources on the receiving machine. A token authenticates
+            delivery. Use an encrypted tunnel for private text.
+          </div>
+        </>
       )}
 
       {isDecision && (
@@ -562,12 +585,64 @@ export function ConfigureTab({
         <>
           <Field label="Resume when">
             <Select
-              value={step.seconds ? 'delay' : 'manual'}
-              options={{ manual: 'After human review', delay: 'After a delay' }}
-              onChange={(v) => change({ seconds: v === 'delay' ? 60 : 0 })}
+              value={step.join ? 'join' : step.seconds ? 'delay' : 'manual'}
+              options={{
+                manual: 'After human review',
+                delay: 'After a delay',
+                join: 'After background steps finish',
+              }}
+              onChange={(v) =>
+                change({
+                  seconds: v === 'delay' ? 60 : 0,
+                  join: v === 'join' ? ['*'] : null,
+                  refresh_context: false,
+                })
+              }
             />
           </Field>
-          {step.seconds > 0 ? (
+          {step.join ? (
+            <>
+              <Field label="Wait for">
+                <Select
+                  value={step.join.includes('*') ? 'all' : 'selected'}
+                  options={{ all: 'All outstanding steps', selected: 'Selected steps' }}
+                  onChange={(v) =>
+                    change({ join: v === 'all' ? ['*'] : background.map((s) => s.id) })
+                  }
+                />
+              </Field>
+              {!step.join.includes('*') && (
+                <MultiSelect
+                  options={[
+                    ...background.map((s) => ({ value: s.id, label: s.name })),
+                    ...step.join
+                      .filter((id) => id !== '*' && !background.some((s) => s.id === id))
+                      .map((id) => ({
+                        value: id,
+                        label: `${stepTargetLabel(flow.steps, id)} · Unavailable`,
+                      })),
+                  ]}
+                  value={step.join}
+                  onChange={(join) => change({ join })}
+                />
+              )}
+              {(!background.length ||
+                !step.join.length ||
+                step.join.some((id) => id !== '*' && !background.some((s) => s.id === id))) && (
+                <div className="alert">Choose an earlier step set to Continue immediately.</div>
+              )}
+              <Toggle
+                label="Continue if a step failed"
+                checked={step.join_allow_failure}
+                change={(join_allow_failure) => change({ join_allow_failure })}
+                hint="Use Join status in Routes to handle failures. Otherwise a failed step stops the run."
+              />
+              <p>
+                Results follow workflow order. The next step can use the combined output or choose a
+                single step by name.
+              </p>
+            </>
+          ) : step.seconds > 0 ? (
             <>
               <Field
                 label="Delay in seconds"
@@ -596,14 +671,83 @@ export function ConfigureTab({
         </>
       )}
 
-      {(isDecision || isAgent) && (
+      {(isDecision || isAgent || isSend || isShell) && (
+        <Field
+          label="When to continue"
+          hint={
+            step.background
+              ? 'The next step can use the same input. Add a Wait step wherever you need these results.'
+              : step.routes.length || step.pause_after
+                ? 'Move routes or review to a Wait step to run this action in the background.'
+                : 'Wait for the result, or let the next step start while this one runs.'
+          }
+        >
+          <Select
+            value={step.background ? 'now' : 'finished'}
+            options={{
+              finished: 'Wait for completion',
+              ...(!step.routes.length && !step.pause_after ? { now: 'Continue immediately' } : {}),
+            }}
+            onChange={(v) => change({ background: v === 'now' })}
+          />
+        </Field>
+      )}
+
+      {(isDecision || isAgent || isSend || isShell) && (
         <details>
           <summary>
             <Settings2 />
             Advanced settings
           </summary>
           <div className="stack">
-            {isDecision ? (
+            {isSend && (
+              <>
+                <Field label="Message port">
+                  <NumberBox
+                    min={1}
+                    max={65535}
+                    value={send.port}
+                    onChange={(port) => setSend({ port })}
+                  />
+                </Field>
+                <Field label="Sender name">
+                  <Input
+                    value={send.sender}
+                    placeholder="Defaults to sender IP"
+                    onChange={(sender) => setSend({ sender })}
+                  />
+                </Field>
+                <Field
+                  label="Thread template"
+                  hint="Use the same value to group related messages. Leave blank to continue an incoming Vigil thread or start a new one."
+                >
+                  <Input
+                    value={send.thread}
+                    placeholder="{{ event.conversation_key }}"
+                    onChange={(thread) => setSend({ thread })}
+                  />
+                </Field>
+              </>
+            )}
+            {isShell && (
+              <>
+                <Field label="Timeout in seconds">
+                  <NumberBox
+                    value={shell.timeout_seconds}
+                    min={1}
+                    max={86400}
+                    onChange={(timeout_seconds) => setShell({ timeout_seconds })}
+                  />
+                </Field>
+                <Toggle
+                  label="Continue on nonzero exit"
+                  hint="Evaluate routes even when the command fails."
+                  checked={shell.allow_failure}
+                  change={(allow_failure) => setShell({ allow_failure })}
+                />
+              </>
+            )}
+            {isDecision && (
               <>
                 <Field label="Override model ID">
                   <Input
@@ -620,29 +764,32 @@ export function ConfigureTab({
                   />
                 </Field>
               </>
-            ) : (
-              <>
-                <Field label="Working directory">
-                  <Input
-                    value={step.cwd}
-                    placeholder={flow.cwd || 'Workflow default'}
-                    onChange={(cwd) => change({ cwd })}
-                  />
-                </Field>
-                <Field label="Extra harness arguments (one per line)">
-                  <textarea
-                    rows={2}
-                    value={step.extra.join('\n')}
-                    onChange={(e) => change({ extra: e.target.value.split('\n') })}
-                  />
-                </Field>
-              </>
             )}
-            <Toggle
-              label="Pause for human review after this step"
-              checked={step.pause_after}
-              change={(pause_after) => change({ pause_after })}
-            />
+            {(isAgent || isShell) && (
+              <Field label="Working directory">
+                <Input
+                  value={step.cwd}
+                  placeholder={flow.cwd || 'Workflow default'}
+                  onChange={(cwd) => change({ cwd })}
+                />
+              </Field>
+            )}
+            {isAgent && (
+              <Field label="Extra harness arguments (one per line)">
+                <textarea
+                  rows={2}
+                  value={step.extra.join('\n')}
+                  onChange={(e) => change({ extra: e.target.value.split('\n') })}
+                />
+              </Field>
+            )}
+            {!step.background && (
+              <Toggle
+                label="Pause for human review after this step"
+                checked={step.pause_after}
+                change={(pause_after) => change({ pause_after })}
+              />
+            )}
             <small>
               Stable step ID: <code>{step.id}</code>
             </small>

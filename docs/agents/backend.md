@@ -6,9 +6,11 @@
 | --- | --- |
 | `config.py` | XDG workspace paths, `AppConfig` dataclasses, TOML loading/patching (`tomlkit`), `0600` `.env` secret store (`resolve_secret`, `save_secret`, `secret_status`). |
 | `sources/base.py` | `SourcePoller` protocol (`hydrate_event`), `SettingDef`, `SourceFieldDef`, `AuthFlow`, `PollEvent`, `canonical_message`, `debounce_settings_schema`, `format_history_lines`, `PollResult`, `CheckResult`, `source_schema_dict`. |
-| `sources/{github,ado,slack}.py` | Self-describing source plugins (polling, hydration, cursors, auth checks, field/setting schemas, context formatting). |
+| `sources/{github,ado,slack}.py` | Self-describing polling sources with hydration, cursors, authentication, settings and fields. |
 | `sources/__init__.py` | `POLLERS` registry, `source_schemas()`, `format_event_context()`. |
-| `workflow_spec.py` | Canonical runners (`condition`, `decision`, `agent`, `wait`), stable `step.id`, Jinja2 `SandboxedEnvironment` (`| float`, `| lower`), outputs/decisions/routes normalization, agent handoff contract. |
+| `sources/vigil.py`, `messages.py` | Push source schema, optional token authentication, separate TCP listener, validated messages and delivery acknowledgements. |
+| `parallel.py`, `shell.py` | Background step scheduling and joins, local shell discovery and bounded process execution. |
+| `workflow_spec.py` | Canonical runners (`condition`, `decision`, `agent`, `wait`, `shell`, `send`), stable `step.id`, Jinja2 `SandboxedEnvironment` (`| float`, `| lower`), outputs/decisions/routes normalization, agent handoff contract. |
 | `store/{schema,events,workflows}.py` | SQLite WAL store, auto-migrations, 6-status inbox (`EVENT_STATUSES`, `USER_EVENT_STATUSES`), intake debounce coalescing (`conversation_key`, `first_seen_at`, `ready_at`, `event_external_ids`), batch status/dispatch operations, decision throttle log, workflows, runs, and steps (`resume_at`). |
 | `decisions.py` | Decision model execution (`gemini` Decisions API and `openai`-compatible chat completions), strict answer validation, SQLite RPM/daily rate limiting. |
 | `catalog.py` | TTL-cached Conclave harness detection and model/effort discovery (including `agy` `effort_baked` reconciliation) plus decision provider model listing. |

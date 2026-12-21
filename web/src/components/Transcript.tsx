@@ -208,7 +208,7 @@ export function Transcript({ runId, step }: { runId: number; step: LiveStep }) {
   const meta = data?.meta
   const entries = data?.entries ?? []
   const segments = groupEntries(entries)
-  const note = progress[runId]
+  const note = progress[key]
 
   const pct =
     meta?.tokens_used && meta?.context_window
@@ -252,7 +252,7 @@ export function Transcript({ runId, step }: { runId: number; step: LiveStep }) {
       </div>
 
       <div className="tr-body">
-        {isRunning && note?.step_index === step.step_index && note.preview && !entries.length && (
+        {isRunning && note?.preview && !entries.length && (
           <p>{note.preview}</p>
         )}
         {!entries.length && (

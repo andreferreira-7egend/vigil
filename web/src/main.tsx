@@ -54,7 +54,7 @@ function App() {
   const [state, setState] = useState<AppState>()
   const [error, setError] = useState('')
   const [offline, setOffline] = useState(false)
-  const [progress, setProgress] = useState<Record<number, StepProgress>>({})
+  const [progress, setProgress] = useState<Record<string, StepProgress>>({})
   const [transcripts, setTranscripts] = useState<Record<string, TranscriptPayload>>({})
   const [version, setVersion] = useState(0)
   const [hash, setHash] = useState(location.hash.slice(1))
@@ -140,9 +140,10 @@ function App() {
     stream.addEventListener('step_progress', (e) => {
       try {
         const payload: StepProgress = JSON.parse((e as MessageEvent).data)
+        const key = `${payload.run_id}:${payload.step_index}`
         setProgress((prev) => ({
           ...Object.fromEntries(Object.entries(prev).slice(-99)),
-          [payload.run_id]: payload,
+          [key]: payload,
         }))
       } catch {
         // ignore malformed frame
@@ -190,7 +191,9 @@ function App() {
   }
 
   const { poller, counts, settings, source_schemas } = state
-  const enabledSources = source_schemas.filter((s) => Boolean(settings.sources[s.name]?.enabled))
+  const activeSources = source_schemas.filter((s) => Boolean(settings.sources[s.name]?.enabled))
+  const enabledSources = activeSources.filter((s) => !s.push)
+  const listening = activeSources.filter((s) => s.push && !state.source_errors[s.name])
 
   const renderNav = (keys: Page[]) =>
     keys.map((key) => {
@@ -235,6 +238,7 @@ function App() {
   }
 
   const hasError =
+    Object.keys(state.source_errors).length > 0 ||
     Boolean(poller.last_error) ||
     Object.values(poller.last_summary.sources || {}).some((s) => Boolean(s.error))
 
@@ -288,7 +292,7 @@ function App() {
                     'dot ' +
                     (offline || hasError
                       ? 'red'
-                      : poller.auto_enabled || poller.is_polling
+                      : poller.auto_enabled || poller.is_polling || listening.length
                         ? 'green'
                         : '')
                   }
@@ -302,7 +306,9 @@ function App() {
                         ? 'Check sources'
                         : poller.auto_enabled
                           ? 'Polling active'
-                          : 'Polling paused'}
+                          : listening.length && !enabledSources.length
+                            ? 'Listening'
+                            : 'Polling paused'}
                 </b>
                 <IconButton
                   title="Polling controls"
@@ -312,8 +318,14 @@ function App() {
               </div>
               <small>
                 {enabledSources.length
-                  ? `${enabledSources.length} enabled · Every ${poller.interval_seconds}s`
-                  : 'No sources enabled'}
+                  ? `${enabledSources.length} enabled · Every ${poller.interval_seconds}s${
+                      listening.length ? ' · Listening' : ''
+                    }`
+                  : listening.length
+                    ? 'Listening for messages'
+                    : activeSources.length
+                      ? 'Check settings in Sources'
+                      : 'No sources enabled'}
               </small>
               <Action
                 className="poll-now"
@@ -328,7 +340,7 @@ function App() {
                 ) : (
                   <>
                     <Cable />
-                    Set up sources
+                    {activeSources.length ? 'Manage sources' : 'Set up sources'}
                   </>
                 )}
               </Action>
@@ -386,6 +398,9 @@ function App() {
                 seconds. New items follow each source’s trigger rule.
               </p>
               {poller.last_error && <div className="alert">{poller.last_error}</div>}
+              {listening.map((src) => (
+                <p key={src.name}>{src.label} listens independently of polling.</p>
+              ))}
               {enabledSources.map((src) => {
                 const summary = poller.last_summary.sources?.[src.name]
                 return (

@@ -346,8 +346,10 @@ export function ModelsPage() {
             ))}
           </div>
           <p>
-            Select the harness, model, reasoning effort, and working directory inside any Agent step.
-            Harnesses are detected on your local PATH.
+            Select the harness, model, reasoning effort, and working directory inside any Agent
+            step. Vigil uses its bundled Conclave library and finds harnesses on your PATH. Run{' '}
+            <code>conclave install</code> separately if you want the harness skills and session
+            integrations. Vigil messaging works without that setup.
           </p>
         </div>
       </div>

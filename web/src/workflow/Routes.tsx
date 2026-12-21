@@ -38,7 +38,13 @@ function RuleBuilder({
     ['>', '>=', '<', '<='].includes(op) ||
     key === 'total_turns' ||
     /_(norm|conf|prob)$/.test(key) ||
-    steps.some((s) => s.decisions.some((q) => q.type === 'score' && 'vars.' + q.name === key))
+    steps.some((s) =>
+      s.decisions.some(
+        (q) =>
+          q.type === 'score' &&
+          (key === 'vars.' + q.name || key === `step[${JSON.stringify(s.id)}].vars.${q.name}`),
+      ),
+    )
 
   const updateParts = (items: string[], op = join) => patch({ when: items.join(op) })
 
@@ -71,7 +77,7 @@ function RuleBuilder({
         }
         const num = isNumeric(key, op)
         const fieldOptions = Object.fromEntries(
-          Object.keys(fields).map((k) => [k, conditionFieldName(k, schemas)]),
+          Object.keys(fields).map((k) => [k, conditionFieldName(k, schemas, steps)]),
         )
         const valueList = fields[key] || []
         const isBool = valueList.length === 2 && valueList[0] === 'true' && valueList[1] === 'false'
@@ -194,10 +200,19 @@ export function RoutesTab({
   const { state } = useApp()
   const step = flow.steps[index]
   const stepsUpToHere = flow.steps.slice(0, index + 1)
-  const isReviewGate = (step.runner === 'wait' && !step.seconds) || step.pause_after
+  const isReviewGate = (step.runner === 'wait' && !step.seconds && !step.join) || step.pause_after
   const [expanded, setExpanded] = useState(open ?? -1)
 
   useEffect(() => setExpanded(open ?? -1), [open])
+
+  if (step.background) {
+    return (
+      <div className="hint">
+        This step starts in the background. Add a Wait step to collect its result and set routes
+        there, or choose Wait for completion in Configure.
+      </div>
+    )
+  }
 
   const setRoutes = (routes: Route[]) => change({ routes })
   const otherWorkflows = Object.fromEntries(

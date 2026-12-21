@@ -20,11 +20,22 @@ Each plugin exposes both **runtime operations** and **UI/workflow metadata**:
   - `hydrate_event(event, config)` — re-fetches upstream conversation activity for an existing event (used by `wait` steps with `refresh_context = true`)
   - `format_event(event)` — formats a `StoredEvent` into readable plain text (`event_context`)
 
-Every built-in source also exposes shared intake grouping and context controls (`debounce_seconds`, `max_wait_seconds`, `context_messages`) via `debounce_settings_schema()`.
+Sources expose grouping controls via `debounce_settings_schema()`. Polling sources can also configure how much upstream context to hydrate. A source with `push = true` receives events directly while `vigil serve` runs and skips scheduled polls.
 
 The HTTP server exposes all registered schemas via `GET /api/state` (`source_schemas`) and live discovered payload keys via `GET /api/sources/{name}/fields`, so the React Sources, Condition Mappings, and Preview panels stay automatically synchronized with backend plugins.
 
 ## Built-In Sources
+
+### Vigil messages (`vigil`)
+
+1. On the receiver, open **Sources → Vigil messages** and enable the source. Keep `127.0.0.1` for local connections or a tunnel. To accept direct connections, enter an IP assigned to this machine. The message port defaults to TCP 8788.
+2. For authenticated delivery, enable **Require a shared token** and save a random, high-entropy secret as `VIGIL_TOKEN`. Use a trusted network or encrypted tunnel. The token authenticates the message and acknowledgement with HMAC-SHA256. The text is sent in cleartext. With authentication off, anyone who can reach the listener can submit items and trigger configured workflows.
+3. Keep **Manual only** to inspect incoming items first, or choose a workflow. Save the source to start listening. **Check settings** validates the configuration locally. **Save source** binds the port. The dashboard and API stay on loopback.
+4. On the sender, add a **Send message** step. Enter the receiver’s reachable IP or hostname and match its port and token settings. The sender can use any workspace secret name for the same token value. Only machines receiving messages need the source enabled.
+
+Delivery uses a dedicated TCP connection and a versioned, newline-terminated JSON message with a 256 KiB frame limit. Vigil acknowledges after SQLite records the item. Repeated IDs are acknowledged once stored without dispatching a duplicate. A manual rerun generates a new ID, so check the receiver if an acknowledgement is lost. Forwarding stops after eight hops to bound automatic reply loops. Reachability, port forwarding and encryption are up to the operator.
+
+The event contains `event.payload.text`, `sender`, `peer` (the connecting IP), `thread`, and `hops`. The sender label is supplied by the sender. Treat it as untrusted text. A thread sets the conversation key `vigil:<thread>` for local history and optional grouping. Sending from another source starts a new thread by default. Forwarding a Vigil message continues its thread unless the step supplies a different thread template.
 
 ### GitHub (`github`)
 

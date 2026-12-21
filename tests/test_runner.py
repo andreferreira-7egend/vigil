@@ -14,10 +14,13 @@ from unittest.mock import patch
 
 from vigil.config import patch_toml_sections, write_private
 from vigil.runner import BackgroundPoller, EventBus, ProgressCallback, WorkflowEngine
+from vigil.server.preview import preview_workflow
+from vigil.shell import installed_shells, run_shell
 from vigil.sources import POLLERS
 from vigil.sources.base import PollEvent, canonical_message
 from vigil.store import Store, WorkflowRun, WorkflowStep
 from vigil.timeutil import format_iso_utc, utc_now
+from vigil.workflow_spec import normalize_steps, render_jinja_template
 
 
 def _wait_run(
@@ -53,6 +56,460 @@ class WorkflowEngineTest(unittest.TestCase):
                 ]
             )
             return store.list_events()[0].id
+
+    def test_shell_render_routing_and_save_failed_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "state.db"
+            event_id = self._seed_event(db)
+            engine = WorkflowEngine(db_path=db, event_bus=EventBus(), default_cwd=root)
+            try:
+                steps = normalize_steps(
+                    [
+                        {
+                            "runner": "shell",
+                            "id": "capture",
+                            "prompt": "printf '%s' {{ event.title | shellquote }}; cat; "
+                            "printf 'reason' >&2; exit 7",
+                            "settings": {"allow_failure": True, "stdin": " by {{ event.author }}"},
+                            "routes": [
+                                {
+                                    "when": "vars.exit_code == '7'",
+                                    "action": "goto",
+                                    "target": "retry",
+                                }
+                            ],
+                        },
+                        {"runner": "wait"},
+                        {
+                            "runner": "shell",
+                            "id": "retry",
+                            "prompt": "printf '%s' {{ step.capture.vars.stderr | shellquote }}",
+                        },
+                        {
+                            "runner": "shell",
+                            "prompt": "printf '%s' {{ step.capture.output | shellquote }} >o; pwd",
+                        },
+                    ]
+                )
+                run = engine.start_run(
+                    event_id=event_id,
+                    workflow_label="Shell",
+                    workflow_slug="shell",
+                    steps=steps,
+                    initial_steering="never append this",
+                )
+                done = _wait_run(db, run.id, {"completed"})
+                self.assertEqual(
+                    done.steps[0].vars,
+                    {
+                        "exit_code": "7",
+                        "stdout": "Check API caching by alice",
+                        "stderr": "reason",
+                    },
+                )
+                self.assertEqual(done.steps[1].status, "skipped")
+                self.assertEqual(done.steps[2].output_text, "reason")
+                self.assertEqual(done.final_output, str(root.resolve()))
+                self.assertEqual((root / "o").read_text(), done.steps[0].output_text)
+
+                steps[0]["settings"]["allow_failure"] = False
+                run = engine.start_run(
+                    event_id=event_id, workflow_label="Shell", workflow_slug="shell", steps=steps
+                )
+                failed = _wait_run(db, run.id, {"failed"})
+                self.assertIn("code 7", failed.error or "")
+                self.assertEqual(failed.steps[0].vars["stderr"], "reason")
+                self.assertEqual(failed.steps[1].status, "pending")
+            finally:
+                engine.shutdown()
+
+    def test_shell_quotes_and_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            title = "a 'quote' \\ $(printf test)\n{{ event.title }}"
+            for shell in installed_shells():
+                with self.subTest(shell=shell):
+                    cmd = render_jinja_template(
+                        "printf '%s' {{ title | shellquote }}", {"title": title, "_shell": shell}
+                    )
+                    result = run_shell(
+                        {"shell": shell, "timeout_seconds": 5}, cmd, "", root, threading.Event()
+                    )
+                    self.assertEqual(result["stdout"], title)
+            settings = {"shell": "sh", "timeout_seconds": 1}
+            result = run_shell(settings, "cat", "a" * 200000, root, threading.Event())
+            self.assertTrue(result["stdout"].endswith("[truncated]"))
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                run_shell(settings, "sleep 20", "", root, threading.Event())
+            cancel = threading.Event()
+            timer = threading.Timer(0.1, cancel.set)
+            timer.start()
+            try:
+                with self.assertRaises(InterruptedError):
+                    run_shell(settings, "sleep 20 | cat", "", root, cancel)
+            finally:
+                timer.join()
+            with patch("vigil.shell.shutil.which", return_value=None):
+                self.assertEqual(installed_shells(), {})
+                with self.assertRaisesRegex(ValueError, "not installed"):
+                    run_shell(settings, "pwd", "", root, threading.Event())
+
+    def test_shell_and_send_preview_has_no_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            steps = [
+                {
+                    "runner": "shell",
+                    "id": "format",
+                    "prompt": "printf '%s' {{ event.payload.text | shellquote }}",
+                    "settings": {"stdin": "{{ event.author }}"},
+                },
+                {
+                    "runner": "send",
+                    "id": "report",
+                    "settings": {
+                        "host": "127.0.0.1",
+                        "thread": "{{ event.author }}",
+                        "token_name": "MISSING",
+                    },
+                },
+            ]
+            body: dict[str, Any] = {
+                "steps": steps,
+                "sample_event": {"source": "vigil"},
+                "sample_outputs": {"format": "formatted"},
+                "mode": "workflow",
+            }
+            db = Path(tmp) / "state.db"
+            with (
+                patch("vigil.runner.send_message") as send,
+                patch("vigil.runner.run_shell") as shell,
+            ):
+                trace = preview_workflow(body=body, db_path=db)
+                self.assertEqual(trace["final_output"], "formatted")
+                self.assertEqual(trace["trace"][0]["inputs"]["stdin"], "Studio")
+                self.assertEqual(trace["trace"][1]["inputs"]["thread"], "Studio")
+                self.assertIn("'Summarize this report'", trace["trace"][0]["rendered_prompt"])
+                body["sample_vars"] = {"exit_code": "9"}
+                trace = preview_workflow(body=body, db_path=db)
+                self.assertEqual(trace["final_status"], "failed")
+                self.assertEqual(len(trace["trace"]), 1)
+                body.update(mode="step", step_index=1)
+                single = preview_workflow(body=body, db_path=db)
+                self.assertEqual(single["rendered_prompt"], "formatted")
+                for step in steps:
+                    empty = {**step, "prompt": "{{ event.payload.missing }}"}
+                    body.update(steps=[empty], step_index=0, sample_vars={})
+                    single = preview_workflow(body=body, db_path=db)
+                    self.assertIn("is empty", single["failure"])
+                    trace = preview_workflow(body={**body, "mode": "workflow"}, db_path=db)
+                    self.assertEqual(trace["final_status"], "failed")
+                send.assert_not_called()
+                shell.assert_not_called()
+
+                bg_decision_steps = [
+                    {
+                        "runner": "decision",
+                        "id": "triage",
+                        "name": "Triage",
+                        "settings": {"profile": "fast", "background": True},
+                        "decisions": {
+                            "urgent": {
+                                "type": "noul",
+                                "instructions": "Is this urgent?",
+                            }
+                        },
+                    },
+                    {
+                        "runner": "wait",
+                        "id": "join",
+                        "name": "Join",
+                        "settings": {"join": ["*"]},
+                        "routes": [
+                            {
+                                "when": 'step["triage"].vars.urgent_prob | float >= 0.8',
+                                "action": "exit",
+                                "output": "escalated",
+                            }
+                        ],
+                    },
+                ]
+                decision_trace = preview_workflow(
+                    body={
+                        "steps": bg_decision_steps,
+                        "sample_event": {"source": "vigil"},
+                        "sample_vars": {
+                            'step["triage"].vars.urgent': "true",
+                            'step["triage"].vars.urgent_prob': "0.92",
+                        },
+                        "mode": "workflow",
+                    },
+                    db_path=db,
+                )
+                self.assertEqual(decision_trace["final_status"], "exited_early")
+                self.assertEqual(decision_trace["final_output"], "escalated")
+
+    def test_selective_join_shares_input_and_waits_in_workflow_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "state.db"
+            event_id = self._seed_event(db)
+            started = {key: threading.Event() for key in ("first", "second", "other", "after")}
+            release = {key: threading.Event() for key in ("first", "second")}
+            prompts: dict[str, str] = {}
+
+            def agent(run: WorkflowRun, step: WorkflowStep, message: str, *args: Any) -> str:
+                prompts[step.step_id] = message
+                if step.step_id in started:
+                    started[step.step_id].set()
+                if step.step_id in release and not release[step.step_id].wait(timeout=5):
+                    raise RuntimeError("test timed out")
+                return step.name
+
+            engine = WorkflowEngine(db_path=db, event_bus=EventBus(), step_executor=agent)
+            try:
+                steps = normalize_steps(
+                    [
+                        {"id": "seed", "name": "Shared", "harness": "codex"},
+                        {
+                            "id": "first",
+                            "name": "One",
+                            "harness": "codex",
+                            "settings": {"background": True},
+                        },
+                        {
+                            "id": "second",
+                            "name": "Two",
+                            "harness": "codex",
+                            "settings": {"background": True},
+                        },
+                        {"id": "other", "name": "Other", "harness": "codex"},
+                        {"runner": "wait", "settings": {"join": ["second"]}},
+                        {"id": "after", "name": "After second", "harness": "codex"},
+                        {"runner": "wait", "settings": {"join": ["*"]}},
+                        {
+                            "id": "end",
+                            "name": "End",
+                            "harness": "codex",
+                            "prompt": (
+                                "{{ step.first.output }} / {{ step.second.output }}"
+                                " / {{ prev_output }}"
+                            ),
+                        },
+                    ]
+                )
+                run = engine.start_run(
+                    event_id=event_id,
+                    workflow_label="Parallel",
+                    workflow_slug="parallel",
+                    steps=steps,
+                )
+                for key in ("first", "second", "other"):
+                    self.assertTrue(started[key].wait(2))
+                    self.assertEqual(prompts[key], "Shared")
+                self.assertFalse(started["after"].is_set())
+                release["second"].set()
+                self.assertTrue(started["after"].wait(2))
+                self.assertEqual(prompts["after"], "Two")
+                self.assertNotIn("end", prompts)
+                release["first"].set()
+                done = _wait_run(db, run.id, {"completed"})
+                self.assertEqual(prompts["end"], "One / Two / One")
+                self.assertEqual(done.total_turns, 8)
+                self.assertEqual(done.vars["join_status"], "done")
+                self.assertTrue(all(s.status == "done" for s in done.steps))
+            finally:
+                for signal in release.values():
+                    signal.set()
+                engine.shutdown()
+
+    def test_background_failures_and_join_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "state.db"
+            event_id = self._seed_event(db)
+            engine = WorkflowEngine(db_path=db, event_bus=EventBus())
+            try:
+                for allow in (True, False):
+                    steps = normalize_steps(
+                        [
+                            {
+                                "id": "bad",
+                                "name": "Failed check",
+                                "runner": "shell",
+                                "prompt": "echo bad >&2; exit 2",
+                                "settings": {"background": True},
+                            },
+                            {
+                                "id": "good",
+                                "name": "Good check",
+                                "runner": "shell",
+                                "prompt": "echo ready",
+                                "settings": {"background": True},
+                            },
+                            {
+                                "runner": "wait",
+                                "settings": {"join": ["*"], "allow_failure": allow},
+                                "routes": [
+                                    {
+                                        "when": (
+                                            "vars.join_status == 'failed' and "
+                                            "step.good.vars.exit_code == '0'"
+                                        ),
+                                        "action": "exit",
+                                        "output": "{{ step.bad.vars.stderr }}",
+                                    }
+                                ],
+                            },
+                            {"runner": "wait"},
+                        ]
+                    )
+                    run = engine.start_run(
+                        event_id=event_id,
+                        workflow_label="Checks",
+                        workflow_slug="checks",
+                        steps=steps,
+                    )
+                    result = _wait_run(db, run.id, {"exited_early" if allow else "failed"})
+                    self.assertEqual(result.steps[0].status, "failed")
+                    self.assertEqual(result.steps[1].status, "done")
+                    self.assertEqual(result.steps[2].vars["failed_steps"], "Failed check")
+                    self.assertNotIn("exit_code", result.vars)
+                    if allow:
+                        self.assertEqual(result.final_output, "bad")
+                run = engine.start_run(
+                    event_id=event_id,
+                    workflow_label="Implicit",
+                    workflow_slug="implicit",
+                    steps=steps[:2],
+                )
+                result = _wait_run(db, run.id, {"failed"})
+                self.assertIn("Failed check", result.error or "")
+                self.assertEqual(result.steps[1].status, "done")
+                self.assertEqual(result.steps[1].output_text, "ready")
+                self.assertNotIn("exit_code", result.vars)
+                run = engine.start_run(
+                    event_id=event_id,
+                    workflow_label="Implicit",
+                    workflow_slug="implicit",
+                    steps=[{**steps[1], "prompt": "sleep 0.2; echo ready"}, steps[0]],
+                )
+                result = _wait_run(db, run.id, {"failed"})
+                self.assertEqual(result.steps[0].output_text, "ready")
+                self.assertEqual(result.steps[1].vars["exit_code"], "2")
+                self.assertNotIn("exit_code", result.vars)
+            finally:
+                engine.shutdown()
+
+    def test_background_cancellation_and_validation(self) -> None:
+        raw = {
+            "runner": "shell",
+            "id": "long",
+            "settings": {"background": True},
+            "prompt": "sleep 30",
+        }
+        for draft in (
+            [{**raw, "routes": [{"action": "exit"}]}],
+            [raw, {"runner": "wait", "settings": {"join": ["missing"]}}],
+            [{"runner": "wait", "settings": {"join": ["long"]}}, raw],
+        ):
+            with self.assertRaises(ValueError):
+                normalize_steps(draft)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "state.db"
+            event_id = self._seed_event(db)
+            engine = WorkflowEngine(db_path=db, event_bus=EventBus())
+            try:
+                run = engine.start_run(
+                    event_id=event_id,
+                    workflow_label="Cancel",
+                    workflow_slug="cancel",
+                    steps=normalize_steps([raw, {"runner": "wait", "settings": {"join": ["*"]}}]),
+                )
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    current = _wait_run(db, run.id, {"running"})
+                    if all(s.status == "running" for s in current.steps):
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail("Background step did not overlap its Wait")
+                result = engine.exit_early(run.id, keep_output=False)
+                self.assertEqual([s.status for s in result.steps], ["cancelled", "cancelled"])
+
+                started = threading.Event()
+                cancelled_ids: list[str] = []
+
+                def slow_agent(
+                    run_obj: WorkflowRun,
+                    step_obj: WorkflowStep,
+                    _message: str,
+                    cancel: threading.Event,
+                    _on_progress: ProgressCallback,
+                    store: Store,
+                    _cwd: Path | None,
+                ) -> str:
+                    store.set_step_child(
+                        run_obj.id, step_obj.step_index, f"child-{step_obj.step_id}"
+                    )
+                    started.set()
+                    cancel.wait(timeout=5)
+                    raise InterruptedError("cancelled")
+
+                bg_agent_engine = WorkflowEngine(
+                    db_path=db, event_bus=EventBus(), step_executor=slow_agent
+                )
+                try:
+                    with (
+                        patch(
+                            "vigil.runner.conclave_state.child",
+                            side_effect=lambda cid: cid,
+                        ),
+                        patch(
+                            "vigil.runner.conclave_state.cancel",
+                            side_effect=lambda cid: cancelled_ids.append(cid),
+                        ),
+                    ):
+                        agent_run = bg_agent_engine.start_run(
+                            event_id=event_id,
+                            workflow_label="Cancel agent",
+                            workflow_slug="cancel-agent",
+                            steps=normalize_steps(
+                                [
+                                    {
+                                        "id": "bg",
+                                        "runner": "agent",
+                                        "harness": "codex",
+                                        "settings": {"background": True},
+                                    },
+                                    {"runner": "wait", "settings": {"join": ["*"]}},
+                                ]
+                            ),
+                        )
+                        self.assertTrue(started.wait(2))
+                        bg_agent_engine.exit_early(agent_run.id, keep_output=False)
+                        self.assertEqual(cancelled_ids, ["child-bg"])
+                finally:
+                    bg_agent_engine.shutdown()
+            finally:
+                engine.shutdown()
+
+    def test_action_settings_validation(self) -> None:
+        for runner, prompt, settings in [
+            ("shell", "", {}),
+            ("shell", "x", {"shell": "../bash"}),
+            ("shell", "x", {"timeout_seconds": 0}),
+            ("shell", "x", {"background": "false"}),
+            ("shell", "x", {"allow_failure": "false"}),
+            ("shell", "x", {"stdin": "{{ bad"}),
+            ("send", "x", {"host": "{{ event.payload.peer }}"}),
+            ("send", "x", {"host": "host", "token_name": "unsafe name"}),
+            ("send", "x", {"host": "host", "port": 65536}),
+            ("send", "x", {"host": "host", "thread": "{{ "}),
+        ]:
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                normalize_steps([{"runner": runner, "prompt": prompt, "settings": settings}])
 
     def test_condition_decision_agent_repair_and_manual_wait(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

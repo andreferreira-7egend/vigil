@@ -128,9 +128,9 @@ def canonical_message(
     return entry
 
 
-def debounce_settings_schema() -> tuple[SettingDef, ...]:
+def debounce_settings_schema(*, include_history: bool = True) -> tuple[SettingDef, ...]:
     """Reusable intake grouping and history depth settings for source plugins."""
-    return (
+    fields = (
         SettingDef(
             key="debounce_seconds",
             label="Group follow-ups for (seconds)",
@@ -163,6 +163,7 @@ def debounce_settings_schema() -> tuple[SettingDef, ...]:
             advanced=True,
         ),
     )
+    return tuple(s for s in fields if include_history or s.key != "context_messages")
 
 
 def format_history_lines(
@@ -308,6 +309,7 @@ def source_schema_dict(poller: SourcePoller) -> dict[str, Any]:
         "name": poller.name,
         "label": poller.label,
         "description": poller.description,
+        "push": getattr(poller, "push", False),
         "auth_flow": poller.auth_flow.to_dict(),
         "settings": [s.to_dict() for s in poller.settings_schema()],
         "fields": [f.to_dict() for f in poller.fields()],

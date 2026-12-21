@@ -32,6 +32,7 @@ from vigil.config import (
 )
 from vigil.decisions import call_decision_model
 from vigil.server.preview import preview_workflow
+from vigil.shell import installed_shells
 from vigil.sources import POLLERS, format_event_context
 from vigil.sources.slack import authenticate_slack_oauth
 from vigil.store import EVENT_STATUSES, USER_EVENT_STATUSES, Store
@@ -151,7 +152,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "")
         origin = self.headers.get("Origin")
         if (
-            host.split(":")[0] not in {"localhost", "127.0.0.1", self.app.host}
+            not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", host)
             or (origin and origin not in {f"http://{host}", f"https://{host}"})
             or (
                 self.headers.get("Sec-Fetch-Site") == "cross-site"
@@ -396,7 +397,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     )
 
         if not validate_only:
-            write_private(target, next_raw)
+            with self.app.messages.configure(parsed):
+                write_private(target, next_raw)
             self.app.background_poller.set_interval(parsed.server.poll_interval_seconds)
             self.app.event_bus.publish("workflows_updated", {})
         self._send_json(
@@ -539,12 +541,20 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     if len({s["name"].lower() for s in steps}) != len(steps):
                         raise ValueError("Each step needs a distinct name")
                     for step in steps:
-                        if step["runner"] == "agent":
-                            if not installed.get(step["harness"], False):
-                                warnings.append(
-                                    f"{step['name']}: harness {step['harness']!r} "
-                                    "is not installed on PATH"
-                                )
+                        if step["runner"] == "agent" and not installed.get(step["harness"], False):
+                            warnings.append(
+                                f"{step['name']}: harness {step['harness']!r} "
+                                "is not installed on PATH"
+                            )
+                        if step["runner"] == "shell":
+                            shell = step["settings"]["shell"]
+                            if shell not in installed_shells():
+                                warnings.append(f"{step['name']}: {shell} is not installed on PATH")
+                        if step["runner"] == "send":
+                            key = step["settings"]["token_name"]
+                            if key and secret_status(cfg).get(key) != "saved":
+                                warnings.append(f"{step['name']}: save {key} in Environment")
+                        if step["runner"] in ("shell", "agent"):
                             folder = step["cwd"] or cwd
                             if folder and not Path(folder).expanduser().is_dir():
                                 warnings.append(
@@ -552,7 +562,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                                     "does not exist yet"
                                 )
                             if (
-                                step["harness"] == "opencode"
+                                step["runner"] == "agent"
+                                and step["harness"] == "opencode"
                                 and step["effort"]
                                 and not step["model"]
                             ):

@@ -1,6 +1,6 @@
 # Vigil
 
-A quiet, local-first dashboard and poller for watching incoming items from **GitHub**, **Azure DevOps**, and **Slack** with visual workflows, decision models, durable wait gates, and autonomous Conclave coding agents.
+Vigil collects items from **GitHub**, **Azure DevOps**, **Slack**, and **other Vigils** into a local inbox. Build visual workflows that route items, run shell commands, delegate to Conclave agents, and send results to other machines.
 
 Everything starts empty and can be configured end-to-end from the browser dashboard — sources, secrets, decision models with rate limits, agent harnesses, triggers, and workflows.
 
@@ -13,6 +13,10 @@ uv run vigil serve
 ```
 
 Open `http://127.0.0.1:8787` to set up sources, secrets, decision models, and workflows.
+
+For a simple **receive → agent → send** workflow, enable [Vigil messages](docs/sources.md#vigil-messages-vigil) on the receiving machines. In the workflow editor, add an Agent followed by Send message, enter the destination IP and select the workflow as the source trigger. Preview the workflow before enabling automatic runs.
+
+`uv run` installs the Conclave dependency. Agent steps need an installed, signed-in harness. [Conclave’s optional setup](docs/agents-and-transcripts.md#installation) is separate. Messaging and shell steps work without a harness.
 
 ## Workspace Layout
 
@@ -36,7 +40,7 @@ vigil claim / ack / fail        # Claim or resolve inbox items manually
 ## Documentation
 
 - [Architecture](docs/architecture.md) — system overview, data flow, and security model.
-- [Workflows](docs/workflows.md) — step types, branching, loops, durable waits, and dry-run tracing.
+- [Workflows](docs/workflows.md) — steps, parallel execution, selective waits, branching, loops, and dry-run tracing.
 - [Sources](docs/sources.md) — built-in sources and the self-describing plugin contract.
 - [Agents & transcripts](docs/agents-and-transcripts.md) — Conclave harnesses, model catalogs, and live transcripts.
 
